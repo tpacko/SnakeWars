@@ -6,6 +6,7 @@ import { play } from "./sound.js";
 
 const trailsCanvas = document.getElementById("trails");
 const headsCanvas = document.getElementById("heads");
+const replayCanvas = document.getElementById("replay");
 const trails = trailsCanvas.getContext("2d", { alpha: false });
 const heads = headsCanvas.getContext("2d");
 const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -35,18 +36,21 @@ const DARKNESS = 190;
 /** How far ahead a blaster notices a line. */
 const AIM = 60;
 
-let arena = { width: 1600, height: 900, radius: 5, itemRadius: 26 };
+export let arena = { width: 1600, height: 900, radius: 5, itemRadius: 26 };
 let scale = 1;
 let state = null;
 let myId = 0;
 let wipeStarted = 0; // While the eraser is at work, the old lines are still on the canvas.
 
 /**
- * id -> { id, x, y, angle, pen, radius, joined, path: [x, y, pen, ...], color }.
+ * id -> { id, x, y, angle, pen, radius, joined, path: [x, y, pen, ...], wiped, color }.
  * A pen is half the width of the line, or 0 in a gap. [joined] counts the steps drawn since the last gap.
+ * There is one step in the path for every tick, so all of it can be shown again. [wiped] has the pens that were
+ * erased since, as step -> { pen, tick }.
  */
 export const snakes = new Map();
 const items = new Map(); // id -> { kind, x, y, at, taken }
+export const itemsSoFar = []; // All of this round, as { id, kind, x, y, from, until }, in ticks.
 let flashedAt = -FLASH_MS; // When all lines were wiped off.
 let lights = { on: true, at: -DIM_MS };
 let wallsOpenUntil = 0; // For this player's snake.
@@ -61,7 +65,7 @@ export function setArena(size) {
 export function place(left, top, width) {
   const height = Math.floor((width * arena.height) / arena.width);
   const dpr = Math.min(devicePixelRatio || 1, 3);
-  for (const canvas of [trailsCanvas, headsCanvas]) {
+  for (const canvas of [trailsCanvas, headsCanvas, replayCanvas]) {
     canvas.width = width * dpr;
     canvas.height = height * dpr;
     canvas.style.cssText = `left:${left}px;top:${top}px;width:${width}px;height:${height}px`;
@@ -92,9 +96,10 @@ export function beginRound(list, isNew, lying) {
   for (const [id, x, y, angle, path, color] of list) {
     let radius = arena.radius;
     for (let i = 2; i < path.length; i += 3) radius = path[i] || radius;
-    snakes.set(id, { id, x, y, angle, pen: path[path.length - 1], radius, joined: 0, path, color });
+    snakes.set(id, { id, x, y, angle, pen: path[path.length - 1], radius, joined: 0, path, wiped: new Map(), color });
   }
   items.clear();
+  itemsSoFar.length = 0;
   lying.forEach(addItem);
   if (wipe) {
     wipeStarted = performance.now();
@@ -112,7 +117,7 @@ export function clear() {
 }
 
 /** Whether a snake went through a wall between these two places, and came out across the board. */
-const jumps = (fromX, fromY, x, y) => Math.abs(x - fromX) > arena.width / 2 || Math.abs(y - fromY) > arena.height / 2;
+export const jumps = (fromX, fromY, x, y) => Math.abs(x - fromX) > arena.width / 2 || Math.abs(y - fromY) > arena.height / 2;
 
 export function advance(id, x, y, pen) {
   const snake = snakes.get(id);
@@ -138,7 +143,12 @@ export function advance(id, x, y, pen) {
   requestDraw();
 }
 
+/** How many ticks a snake has moved for. */
+export const ticksOf = (snake) => snake.path.length / 3 - 1;
+const now = () => Math.max(0, ...[...snakes.values()].map(ticksOf));
+
 export function addItem([id, kind, x, y]) {
+  itemsSoFar.push({ id, kind, x, y, from: now(), until: Infinity });
   items.set(id, { kind, x, y, at: performance.now(), taken: false });
   requestDraw();
 }
@@ -149,6 +159,7 @@ export function takeItem(id) {
   if (!item) return;
   item.taken = true;
   item.at = performance.now();
+  itemsSoFar.find((it) => it.id === id).until = now();
   requestDraw();
 }
 
@@ -156,9 +167,14 @@ export const isWholeBoard = (radius) => radius > arena.width;
 
 /** Takes away all lines around a place, or all there are. */
 export function erase(x, y, radius) {
+  const tick = now();
   for (const snake of snakes.values()) {
-    const { path } = snake;
-    for (let i = 0; i < path.length; i += 3) if (Math.hypot(path[i] - x, path[i + 1] - y) < radius) path[i + 2] = 0;
+    const { path, wiped } = snake;
+    for (let i = 0; i < path.length; i += 3) {
+      if (!path[i + 2] || Math.hypot(path[i] - x, path[i + 1] - y) >= radius) continue;
+      wiped.set(i / 3, { pen: path[i + 2], tick });
+      path[i + 2] = 0;
+    }
     snake.pen = path[path.length - 1];
     snake.joined = 0;
     while (snake.pen && snake.joined < 3 && path[path.length - 4 - 3 * snake.joined]) snake.joined++;
@@ -211,17 +227,21 @@ export function cheer(text) {
 
 function cleanBoard(x, y, width, height) {
   trails.save();
-  trails.setTransform(1, 0, 0, 1, 0, 0);
   trails.beginPath();
-  trails.rect(x * scale, y * scale, width * scale, height * scale);
+  trails.rect(x, y, width, height);
   trails.clip();
-  trails.fillStyle = BOARD;
-  trails.fillRect(0, 0, trailsCanvas.width, trailsCanvas.height);
-  if (texture.complete && texture.naturalWidth) trails.drawImage(texture, 0, 0, trailsCanvas.width, trailsCanvas.height);
+  paintBoard(trails);
   trails.restore();
-  trails.strokeStyle = EDGE;
-  trails.lineWidth = 3;
-  trails.strokeRect(1.5, 1.5, arena.width - 3, arena.height - 3);
+}
+
+/** An empty board. The context has to be set to arena units. */
+export function paintBoard(context) {
+  context.fillStyle = BOARD;
+  context.fillRect(0, 0, arena.width, arena.height);
+  if (texture.complete && texture.naturalWidth) context.drawImage(texture, 0, 0, arena.width, arena.height);
+  context.strokeStyle = EDGE;
+  context.lineWidth = 3;
+  context.strokeRect(1.5, 1.5, arena.width - 3, arena.height - 3);
 }
 
 function redrawTrails() {
@@ -229,24 +249,32 @@ function redrawTrails() {
   trails.setTransform(scale, 0, 0, scale, 0, 0);
   trails.lineCap = trails.lineJoin = "round";
   cleanBoard(0, 0, arena.width, arena.height);
-  for (const { path, color } of snakes.values()) {
-    trails.strokeStyle = color;
-    let width = 0;
-    for (let i = 0; i < path.length; i += 3) {
-      const [x, y, pen] = [path[i], path[i + 1], path[i + 2]];
-      if (!pen) continue;
-      if (pen !== width) {
-        if (width) trails.stroke();
-        trails.beginPath();
-        trails.lineWidth = pen * 2;
-        width = pen;
-      }
-      const joined = path[i - 1] && !jumps(path[i - 3], path[i - 2], x, y);
-      trails.moveTo(joined ? path[i - 3] : x - 0.01, joined ? path[i - 2] : y);
-      trails.lineTo(x, y);
+  for (const snake of snakes.values()) drawLine(trails, snake);
+}
+
+/** A snake's pen at one step of its path, as it was at some [tick]. */
+export const penAt = ({ path, wiped }, step, tick = Infinity) => path[step * 3 + 2] || (wiped.get(step)?.tick > tick ? wiped.get(step).pen : 0);
+
+/** A snake's line between two steps of its path, as it was at some [tick]. */
+export function drawLine(context, snake, from = 0, to = ticksOf(snake), tick = Infinity) {
+  const { path, color } = snake;
+  context.strokeStyle = color;
+  let width = 0;
+  for (let step = from; step <= Math.min(to, ticksOf(snake)); step++) {
+    const pen = penAt(snake, step, tick);
+    if (!pen) continue;
+    if (pen !== width) {
+      if (width) context.stroke();
+      context.beginPath();
+      context.lineWidth = pen * 2;
+      width = pen;
     }
-    if (width) trails.stroke();
+    const i = step * 3;
+    const joined = step && penAt(snake, step - 1, tick) && !jumps(path[i - 3], path[i - 2], path[i], path[i + 1]);
+    context.moveTo(joined ? path[i - 3] : path[i] - 0.01, joined ? path[i - 2] : path[i + 1]);
+    context.lineTo(path[i], path[i + 1]);
   }
+  if (width) context.stroke();
 }
 
 let drawRequested = false;

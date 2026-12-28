@@ -85,6 +85,7 @@
 <main id="game" class="screen">
   <canvas id="trails"></canvas>
   <canvas id="heads"></canvas>
+  <canvas id="replay" hidden></canvas>
   <ol id="scores"></ol>
   <div id="tools">
     <button id="pause" class="icon" aria-label="Pause" hidden><svg viewBox="0 0 24 24"><path d="M8 5V19M16 5V19"/></svg></button>
@@ -95,6 +96,7 @@
     <p data-side="-1"><svg viewBox="0 0 48 32"><path d="M44 26C40 10 22 6 8 14M20 4L7 14L20 24"/></svg><span></span></p>
     <p data-side="1"><span></span><svg viewBox="0 0 48 32"><path d="M4 26C8 10 26 6 40 14M28 4L41 14L28 24"/></svg></p>
   </div>
+  <div id="replay-note" hidden><p></p><span></span></div>
   <section id="standings" class="panel" hidden>
     <h2></h2>
     <ol></ol>

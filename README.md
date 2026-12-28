@@ -9,6 +9,7 @@ A chalkboard take on *Achtung, die Kurve!* for up to five players in the same ro
 - Your snake never stops. Hold the left or right side of the screen to turn, or the arrow keys on a PC.
 - Hit a wall or any line, even your own, and you're out. Lines have gaps now and then, and you can slip through them.
 - Each time someone crashes, everyone still going gets a point.
+- Crash, and you see it again in slow motion. The crash that decides a round is replayed for everyone.
 - The board stays as it is after a round until everyone has tapped the screen.
 
 ## Start a game

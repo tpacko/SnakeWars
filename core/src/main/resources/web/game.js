@@ -4,6 +4,7 @@
 import * as board from "./board.js";
 import { snakes } from "./board.js";
 import { COUNT as KIND_COUNT, icon, isBad, kindsOff, nameOf as nameOfKind, onKindsChange, updateKinds } from "./powerups.js";
+import * as replay from "./replay.js";
 import { element, hideStandings, loadRecords, metres, readyMark, setResults, showResults, showStandings, snakeMark } from "./results.js";
 import { isMuted, play, setMuted, wake } from "./sound.js";
 import { openWheel, ownerOf, setUpWheel, updateWheel } from "./wheel.js";
@@ -101,6 +102,7 @@ function receive(message) {
       $("offline").hidden = true;
       $("join-note").textContent = "This game already has 5 players. Try again when someone leaves.";
       state = null;
+      forgetReplays();
       show("join");
       break;
     case "state": update(message); break;
@@ -157,15 +159,11 @@ function show(name) {
   if (name === "game") layout();
 }
 
-let nextScreen = 0; // Timers that show the scores once everyone has seen the last crash.
 let scoresBefore = new Map();
-const LOOK_MS = 900; // Time to see the last crash. Taps before that were meant for steering.
-let askingSince = 0; // When this player could first say that they are ready for the next round.
 
 function update(next) {
   const before = state;
   state = next;
-  clearTimeout(nextScreen);
   board.update(state, myId);
   updateWheel(state.players, myId);
   if (picked && player(myId)) localStorage.color = player(myId).color;
@@ -185,8 +183,12 @@ function update(next) {
     hideStandings();
     $("between").hidden = true;
   }
-  askingSince = state.phase === "roundOver" ? askingSince || performance.now() + (before?.phase === "playing" ? LOOK_MS : 0) : 0;
-  const justEnded = before?.phase === "playing";
+  const over = state.phase === "roundOver" || state.phase === "matchOver";
+  const justEnded = before?.phase === "playing" && over;
+  if (!over && state.phase !== "playing") forgetReplays();
+  if (justEnded) watchTheEnd(crashes.last);
+  else if (crashes.mine) watch(crashes.mine);
+  crashes = {};
 
   switch (state.phase) {
     case "lobby":
@@ -194,17 +196,53 @@ function update(next) {
       show("lobby");
       break;
     case "matchOver":
-      if (justEnded) nextScreen = setTimeout(finish, 2500);
-      else finish();
+      if (!ending) finish();
       break;
     case "roundOver":
       show("game");
-      if (!state.paused) nextScreen = setTimeout(askWhoIsReady, askingSince - performance.now());
+      if (!ending && !state.paused) askWhoIsReady();
       break;
     default:
       show("game");
   }
   makeSounds(before, justEnded);
+}
+
+// ---------------------------------------------------------------- replays
+
+const LOOK_MS = 900; // Time to see a crash as it happens.
+const WINNER_MS = 1300;
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+
+let crashes = {}; // What was just heard: { mine, last }, as in replay.show().
+let shown = Promise.resolve(); // One replay at a time.
+let scene = 0; // Goes up when a round is history, so that nothing from it shows up late.
+let ending = false; // From the crash that ended the round until this player has seen it again.
+$("replay-note").querySelector("span").textContent = touch ? "Tap to skip" : "Space to skip";
+
+function watch(crash) {
+  const now = scene;
+  shown = shown.then(() => wait(LOOK_MS)).then(() => { if (crash && now === scene) return replay.show(crash); });
+  return shown;
+}
+
+/** Everyone sees the crash that decided the round. Only then come the scores. */
+async function watchTheEnd(crash) {
+  const now = scene;
+  ending = true;
+  await watch(crash);
+  if (state?.phase === "matchOver") await wait(WINNER_MS);
+  if (now !== scene) return;
+  ending = false;
+  if (state.phase === "matchOver") finish();
+  else if (!state.paused) askWhoIsReady();
+}
+
+function forgetReplays() {
+  scene++;
+  ending = false;
+  shown = Promise.resolve();
+  replay.stop(true);
 }
 
 // ---------------------------------------------------------------- between rounds
@@ -221,7 +259,7 @@ function askWhoIsReady() {
 }
 
 function readyForNextRound() {
-  if (state?.phase !== "roundOver" || state.paused || performance.now() < askingSince || player(myId)?.ready) return;
+  if (state?.phase !== "roundOver" || state.paused || ending || player(myId)?.ready) return;
   play("tap");
   send({ t: "ready", on: true });
 }
@@ -245,18 +283,31 @@ function finish() {
   $("results-note").textContent = isHost ? readiness() : "Waiting for " + hostName() + " to start again";
 }
 
+/** Seen by one of the players, or by nobody in particular. */
+function describeCrash([id, cause, by], viewer) {
+  const who = id === viewer ? "You" : nameOf(id);
+  return {
+    left: who + " left",
+    wall: who + " hit the wall",
+    own: who + " hit " + (id === viewer ? "your" : "their") + " own line",
+    line: who + " hit " + (by === viewer ? "your" : nameOf(by) + "'s") + " line",
+    head: who + " and " + (by === viewer ? "you" : nameOf(by)) + " collided",
+  }[cause];
+}
+
 function showCrashes(list) {
   const out = new Set(list.map(([id]) => id));
   let pairs = 0;
-  for (const [id, cause, by] of list) {
-    const name = nameOf(id);
-    let text = {
-      left: name + " left",
-      wall: name + " hit the wall",
-      own: name + " hit their own line",
-      line: name + " hit " + nameOf(by) + "'s line",
-      head: name + " and " + nameOf(by) + " collided",
-    }[cause];
+  // There is nothing to see when someone leaves.
+  const visible = list.filter(([, cause]) => cause !== "left").map((crash) => {
+    const [id, , by] = crash;
+    return { id, by, tick: board.ticksOf(snakes.get(id)), text: describeCrash(crash, myId) };
+  });
+  const mine = visible.find(({ id }) => id === myId);
+  crashes = { mine, last: mine ?? visible[0] };
+  for (const crash of list) {
+    const [id, cause, by] = crash;
+    let text = describeCrash(crash);
     if (cause === "head" && out.has(by) && pairs++ % 2) text = ""; // Both are in the list, but it was one crash.
     board.crash(id, text);
   }
@@ -478,6 +529,7 @@ function layout() {
   const height = Math.floor(width / ratio);
   const left = Math.floor((innerWidth - width) / 2);
   const y = top + Math.floor((innerHeight - top - height) / 2);
+  replay.stop(true); // Its picture would have the wrong size.
   board.place(left, y, width);
   $("game").className = "screen " + (beside ? "beside" : "above");
   $("scores").style.width = beside ? Math.max(48, left - 20) + "px" : "";
@@ -564,7 +616,7 @@ function release(key) {
 
 const isControl = (target) => target.closest("button, #paused");
 $("game").addEventListener("pointerdown", (event) => {
-  if (isControl(event.target)) return;
+  if (isControl(event.target) || replay.skip()) return;
   press(event.pointerId, event.clientX < innerWidth / 2 ? -1 : 1);
   readyForNextRound();
 });
@@ -578,7 +630,7 @@ addEventListener("keydown", (event) => {
       event.preventDefault();
       press(event.code, KEYS[event.code]);
     } else if (event.code === "Escape" && isHost) pause(!state.paused);
-    else if ((event.code === "Space" || event.code === "Enter") && !isControl(event.target)) readyForNextRound();
+    else if ((event.code === "Space" || event.code === "Enter") && !isControl(event.target) && !replay.skip()) readyForNextRound();
   } else if (event.code === "Enter" && isHost && event.target === document.body) send({ t: "start" });
 });
 addEventListener("keyup", (event) => release(event.code));

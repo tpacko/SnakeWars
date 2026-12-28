@@ -163,6 +163,7 @@ class GameServer(
             "style.css" to ContentType.Text.CSS,
             "game.js" to ContentType.Text.JavaScript,
             "board.js" to ContentType.Text.JavaScript,
+            "replay.js" to ContentType.Text.JavaScript,
             "results.js" to ContentType.Text.JavaScript,
             "sound.js" to ContentType.Text.JavaScript,
             "wheel.js" to ContentType.Text.JavaScript,
