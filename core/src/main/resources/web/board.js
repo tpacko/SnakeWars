@@ -16,7 +16,7 @@ const BOARD = ink("board");
 const EDGE = ink("edge");
 const CHALK = ink("chalk");
 const DUST = ink("dust");
-const ITEM_COLORS = { own: ink("snake-6"), others: ink("snake-2"), icon: ink("surround") };
+const SURROUND = ink("surround");
 
 const texture = new Image();
 texture.src = "/board.webp";
@@ -26,6 +26,14 @@ const WIPE_MS = 780;
 const LABEL_MS = 1700;
 const DUST_MS = 700;
 const POP_MS = 220;
+const FLASH_MS = 500;
+const DIM_MS = 300;
+
+/** How far this player sees when the lights are out, and where it is completely dark. */
+const SIGHT = 120;
+const DARKNESS = 190;
+/** How far ahead a blaster notices a line. */
+const AIM = 60;
 
 let arena = { width: 1600, height: 900, radius: 5, itemRadius: 26 };
 let scale = 1;
@@ -38,7 +46,9 @@ let wipeStarted = 0; // While the eraser is at work, the old lines are still on 
  * A pen is half the width of the line, or 0 in a gap. [joined] counts the steps drawn since the last gap.
  */
 export const snakes = new Map();
-const items = new Map(); // id -> { kind, forOthers, x, y, at, taken }
+const items = new Map(); // id -> { kind, x, y, at, taken }
+let flashedAt = -FLASH_MS; // When all lines were wiped off.
+let lights = { on: true, at: -DIM_MS };
 let wallsOpenUntil = 0; // For this player's snake.
 const labels = []; // { text, x, y, color, at }
 const dust = []; // { x, y, vx, vy, size, color, at }
@@ -65,10 +75,15 @@ export const ratio = () => arena.width / arena.height;
 export function update(nextState, id) {
   state = nextState;
   myId = id;
-  const walls = state.players.find((p) => p.id === id)?.effects.find(([kind]) => kind === "walls");
+  const me = state.players.find((p) => p.id === id);
+  const walls = me?.effects.find(([kind]) => kind === "walls");
   wallsOpenUntil = walls ? performance.now() + walls[1] * 1000 / 60 : 0;
+  const on = !has(me, "dark");
+  if (on !== lights.on) lights = { on, at: performance.now() };
   requestDraw();
 }
+
+const has = (player, wanted) => !!player?.effects.some(([kind]) => kind === wanted);
 
 export function beginRound(list, isNew, lying) {
   const wipe = isNew && snakes.size > 0 && !calm;
@@ -123,19 +138,35 @@ export function advance(id, x, y, pen) {
   requestDraw();
 }
 
-export function addItem([id, kind, forOthers, x, y]) {
-  items.set(id, { kind, forOthers, x, y, at: performance.now(), taken: false });
+export function addItem([id, kind, x, y]) {
+  items.set(id, { kind, x, y, at: performance.now(), taken: false });
   requestDraw();
 }
 
-/** Someone got it. Returns what it was. */
+/** Someone got it. */
 export function takeItem(id) {
   const item = items.get(id);
-  if (!item) return null;
+  if (!item) return;
   item.taken = true;
   item.at = performance.now();
   requestDraw();
-  return item;
+}
+
+export const isWholeBoard = (radius) => radius > arena.width;
+
+/** Takes away all lines around a place, or all there are. */
+export function erase(x, y, radius) {
+  for (const snake of snakes.values()) {
+    const { path } = snake;
+    for (let i = 0; i < path.length; i += 3) if (Math.hypot(path[i] - x, path[i + 1] - y) < radius) path[i + 2] = 0;
+    snake.pen = path[path.length - 1];
+    snake.joined = 0;
+    while (snake.pen && snake.joined < 3 && path[path.length - 4 - 3 * snake.joined]) snake.joined++;
+  }
+  redrawTrails();
+  if (isWholeBoard(radius)) flashedAt = calm ? flashedAt : performance.now();
+  else raiseDust(x, y, CHALK, 30);
+  requestDraw();
 }
 
 /** Marks a crash where it happened. An empty text only raises the dust. */
@@ -144,14 +175,18 @@ export function crash(id, text) {
   if (!snake) return;
   const at = performance.now();
   if (text) labels.push({ text, x: snake.x, y: snake.y, color: snake.color, at, above: 40 });
-  if (!calm) {
-    for (let i = 0; i < 16; i++) {
-      const direction = Math.random() * 2 * Math.PI;
-      const speed = 30 + Math.random() * 110;
-      dust.push({ x: snake.x, y: snake.y, vx: Math.cos(direction) * speed, vy: Math.sin(direction) * speed, size: 2 + Math.random() * 5, color: snake.color, at });
-    }
-  }
+  raiseDust(snake.x, snake.y, snake.color, 16);
   requestDraw();
+}
+
+function raiseDust(x, y, color, specks) {
+  if (calm) return;
+  const at = performance.now();
+  for (let i = 0; i < specks; i++) {
+    const direction = Math.random() * 2 * Math.PI;
+    const speed = 30 + Math.random() * 110;
+    dust.push({ x, y, vx: Math.cos(direction) * speed, vy: Math.sin(direction) * speed, size: 2 + Math.random() * 5, color, at });
+  }
 }
 
 /** How long a snake's line is by now, gaps included. */
@@ -169,7 +204,9 @@ export function cheer(text) {
   const snake = snakes.get(myId);
   if (!snake) return;
   const across = snake.angle + Math.PI / 2;
-  labels.push({ text, x: snake.x + Math.cos(across) * 46, y: snake.y + Math.sin(across) * 46, color: CHALK, at: performance.now(), above: 0 });
+  const last = labels.findIndex((label) => label.mine);
+  if (last >= 0) labels.splice(last, 1); // Two at once could not be read.
+  labels.push({ mine: true, text, x: snake.x + Math.cos(across) * 46, y: snake.y + Math.sin(across) * 46, color: CHALK, at: performance.now(), above: 0 });
 }
 
 function cleanBoard(x, y, width, height) {
@@ -233,9 +270,7 @@ function draw(now) {
   for (const snake of snakes.values()) {
     const player = state.players.find((p) => p.id === snake.id);
     if (!player?.alive) continue;
-    heads.fillStyle = snake.color;
-    circle(snake.x, snake.y, snake.radius * 1.5);
-    heads.fill();
+    drawHead(snake, player);
     if (state.phase === "countdown") introduce(snake, player);
     else if (over && state.target) {
       heads.strokeStyle = snake.color;
@@ -246,11 +281,57 @@ function draw(now) {
     }
   }
   drawDust(now);
+  drawFlash(now);
+  drawDarkness(now);
   drawLabels(now);
   if (state.phase === "countdown" && !state.paused) {
     heads.fillStyle = CHALK;
     write(String(state.count), arena.width / 2, arena.height / 2, 200);
   }
+}
+
+/** A ghost is hollow, and a blaster shows how far it reaches. */
+function drawHead(snake, player) {
+  heads.fillStyle = heads.strokeStyle = snake.color;
+  if (has(player, "ghost")) {
+    heads.lineWidth = 3;
+    circle(snake.x, snake.y, snake.radius * 1.5 + 3);
+    heads.stroke();
+  } else {
+    circle(snake.x, snake.y, snake.radius * 1.5);
+    heads.fill();
+  }
+  if (!has(player, "blaster")) return;
+  for (let ahead = 22; ahead <= AIM; ahead += 19) {
+    circle(snake.x + Math.cos(snake.angle) * ahead, snake.y + Math.sin(snake.angle) * ahead, 2.5);
+    heads.fill();
+  }
+}
+
+function drawFlash(now) {
+  const age = Math.max(0, now - flashedAt) / FLASH_MS;
+  if (age >= 1) return;
+  heads.globalAlpha = (1 - age) * .4;
+  heads.fillStyle = DUST;
+  heads.fillRect(0, 0, arena.width, arena.height);
+  heads.globalAlpha = 1;
+  requestDraw();
+}
+
+/** Leaves only what is close to this player's snake. */
+function drawDarkness(now) {
+  const age = calm ? 1 : Math.min(1, Math.max(0, now - lights.at) / DIM_MS);
+  const snake = snakes.get(myId);
+  if (age < 1) requestDraw();
+  else if (lights.on) return;
+  if (!snake) return;
+  const shade = heads.createRadialGradient(snake.x, snake.y, SIGHT, snake.x, snake.y, DARKNESS);
+  shade.addColorStop(0, "transparent");
+  shade.addColorStop(1, SURROUND);
+  heads.globalAlpha = lights.on ? 1 - age : age;
+  heads.fillStyle = shade;
+  heads.fillRect(0, 0, arena.width, arena.height);
+  heads.globalAlpha = 1;
 }
 
 /** Wipes last round's lines off in three strokes, like a duster would. */
@@ -289,7 +370,7 @@ function drawItems(now) {
     heads.globalAlpha = item.taken ? 1 - age : 1;
     heads.translate(item.x, item.y);
     heads.scale(size, size);
-    drawItem(heads, item, arena.itemRadius, ITEM_COLORS);
+    drawItem(heads, item.kind, arena.itemRadius);
     heads.restore();
   }
 }

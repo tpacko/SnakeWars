@@ -40,6 +40,14 @@ object Rules {
     const val ITEM_MARGIN = 80f
     const val MAX_ITEMS = 4
 
+    /** How far ahead a blaster notices a line, and how much it takes away. */
+    const val BLAST_RANGE = 60f
+    const val BLAST_RADIUS = 48f
+
+    /** With square turns: how far a snake goes between two corners while a side is held, and at least. */
+    const val HELD_CORNER = 80f
+    const val MIN_CORNER = 30f
+
     /** Ticks until the first power-up of a round appears, and between one and the next. */
     const val FIRST_ITEM_TICKS = 2 * TICKS_PER_SECOND
     const val MIN_ITEM_TICKS = 2 * TICKS_PER_SECOND

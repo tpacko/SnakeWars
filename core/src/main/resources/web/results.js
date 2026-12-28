@@ -28,7 +28,7 @@ const some = (n, thing) => n + " " + thing + (n === 1 ? "" : "s");
 // ---------------------------------------------------------------- between rounds
 
 /** Every player's snake crawls from its old score to the new one, towards the finish line. */
-const TICK_BOX = '<svg class="box" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M7.5 12.5L11 16L17 8.5"/></svg>';
+export const TICK_BOX = '<svg class="box" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M7.5 12.5L11 16L17 8.5"/></svg>';
 for (const input of document.querySelectorAll(".tick input")) input.insertAdjacentHTML("afterend", TICK_BOX);
 
 export function readyMark(ready) {

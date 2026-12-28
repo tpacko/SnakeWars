@@ -15,7 +15,7 @@ A chalkboard take on *Achtung, die Kurve!* for up to five players in the same ro
 
 1. Install the app on one phone (Android 8 or newer) and tap **Host a game**.
 2. The others scan the QR code or type the address into a browser on the same Wi-Fi. They can also use the app and tap **Join a game**.
-3. Guests tick **I'm ready**, and the host starts the match. The host also picks the speed, the length of the match and whether there are power-ups.
+3. Guests tick **I'm ready**, and the host starts the match. The host also picks the speed, the length of the match and which power-ups are in the game.
 
 ![The lobby with five players and a QR code](docs/images/lobby.webp)
 
@@ -25,9 +25,9 @@ Everyone can pick any colour that isn't too close to someone else's.
 
 ## Power-ups
 
-Steer into one to pick it up. The effects last a few seconds.
+Steer into one to pick it up. Round ones change your own snake, square ones everybody else's, and diamonds can hit anyone. Most effects last a few seconds. The host can switch each of them on or off in the lobby.
 
-![Round power-ups change your own snake: thin line, faster, slower, through walls. Square ones change everybody else's: thick line, faster, slower, reversed.](docs/images/power-ups.webp)
+![The host's list of power-ups. Your own snake: thin line, faster, slower, through walls, ghost, blaster. Everybody else's: thick line, faster, slower, reversed, square turns, lights out. Anyone's: eraser, mystery.](docs/images/power-ups.webp)
 
 ## After a match
 

@@ -10,6 +10,7 @@ import kotlin.random.Random
 
 private const val EAST = 0f
 private const val SOUTH = (PI / 2).toFloat()
+private const val WEST = PI.toFloat()
 
 class PowerUpTest {
     private val noGaps = { Float.MAX_VALUE }
@@ -45,12 +46,12 @@ class PowerUpTest {
 
     @Test
     fun someAreForWhoeverGetsThemAndSomeForEveryoneElse() {
-        for (kind in PowerUp.entries) {
+        for (kind in PowerUp.entries - PowerUp.ERASER - PowerUp.MYSTERY) {
             val round = round(Start(1, 200f, 200f, EAST), Start(2, 200f, 500f, EAST), Start(3, 200f, 800f, EAST))
             round.drop(kind, 240f, 200f)
             round.run(10)
             val affected = round.snakes.filter { kind in it.effects }.map { it.id }
-            assertEquals(kind.name, if (kind.forOthers) listOf(2, 3) else listOf(1), affected)
+            assertEquals(kind.name, if (kind.target == Target.OTHERS) listOf(2, 3) else listOf(1), affected)
         }
     }
 
@@ -220,10 +221,222 @@ class PowerUpTest {
         assertEquals(listOf(CrashCause.WALL), round.run(100).map { it.cause })
     }
 
+    // ---- ghost
+
+    @Test
+    fun aGhostGoesThroughLinesAndLeavesNone() {
+        val round = round(Start(1, 300f, 450f, EAST), Start(2, 500f, 200f, SOUTH))
+        round.give(2, PowerUp.GHOST)
+        assertEquals(emptyList<Crash>(), round.run(200))
+        assertTrue("past the line", round[2].y > 600f)
+        assertEquals("where it was before that", 1, round[2].path.count { it.pen })
+    }
+
+    @Test
+    fun aGhostGoesThroughHeadsToo() {
+        val round = round(Start(1, 600f, 450f, EAST), Start(2, 1000f, 453f, WEST))
+        round.give(1, PowerUp.GHOST)
+        assertEquals(emptyList<Crash>(), round.run(100))
+    }
+
+    @Test
+    fun aGhostStillHitsWalls() {
+        val round = round(Start(1, 1500f, 450f, EAST), Start(2, 200f, 100f, EAST))
+        round.give(1, PowerUp.GHOST)
+        assertEquals(listOf(Crash(1, CrashCause.WALL)), round.run(100))
+    }
+
+    @Test
+    fun linesNeverCloseOnAGhostInsideThem() {
+        val round = round(Start(1, 300f, 450f, EAST), Start(2, 500f, 200f, SOUTH))
+        round[2].effects[PowerUp.GHOST] = 100 // Runs out right on the line.
+        assertEquals(emptyList<Crash>(), round.run(140))
+        assertTrue("draws again", round[2].path.last().pen)
+        assertFalse("but not before it was out", round[2].path.any { it.pen && it.y in 440f..458f })
+    }
+
+    @Test
+    fun afterwardsAGhostCrashesLikeAnyoneElse() {
+        val round = round(Start(1, 300f, 450f, EAST), Start(2, 500f, 100f, SOUTH))
+        round[2].effects[PowerUp.GHOST] = 60
+        assertEquals(listOf(Crash(2, CrashCause.LINE, 1)), round.run(200))
+    }
+
+    // ---- blaster
+
+    @Test
+    fun aBlasterShootsOneHoleIntoTheLineAhead() {
+        val round = round(Start(1, 400f, 450f, EAST), Start(2, 500f, 200f, SOUTH), Start(3, 200f, 650f, EAST))
+        round.give(2, PowerUp.BLASTER)
+        val erasures = mutableListOf<Erasure>()
+        val crashes = List(200) { round.step().also { erasures += round.erasures } }.flatten()
+        assertEquals("the second line is still there", listOf(Crash(2, CrashCause.LINE, 3)), crashes)
+        val hole = erasures.single()
+        assertEquals(500f, hole.x, 1f)
+        assertEquals(445f, hole.y, 10f)
+        assertEquals(Rules.BLAST_RADIUS, hole.radius, 0f)
+        assertFalse(PowerUp.BLASTER in round[2].effects)
+        val gone = round[1].path.filter { !it.pen }.map { it.x }
+        assertEquals("the hole is as wide as it says", 2 * Rules.BLAST_RADIUS, gone.max() - gone.min(), 8f)
+    }
+
+    @Test
+    fun aBlasterWaitsUntilThereIsSomethingToShootAt() {
+        val round = apart()
+        round.give(1, PowerUp.BLASTER)
+        round.steer(1, 1)
+        round.run(40)
+        round.steer(1, 0)
+        assertTrue("not at its own tail", PowerUp.BLASTER in round[1].effects)
+        round.run(100)
+        assertTrue(PowerUp.BLASTER in round[1].effects)
+    }
+
+    // ---- square turns
+
+    private fun Round.heading(id: Int) = Math.toDegrees(this[id].angle.toDouble()).let { ((it % 360) + 360) % 360 }
+
+    @Test
+    fun squareTurnsAreRightAngles() {
+        val round = apart()
+        round.give(1, PowerUp.SQUARE)
+        round.steer(1, 1)
+        round.step()
+        assertEquals("at once", 90.0, round.heading(1), 0.1)
+        round.run(20)
+        assertEquals("and only once for now", 90.0, round.heading(1), 0.1)
+        round.run((Rules.HELD_CORNER / Rules.STEP).toInt() - 15)
+        assertEquals("again while the side is held", 180.0, round.heading(1), 0.1)
+        round.steer(1, 0)
+        round.run(20)
+        round.steer(1, -1)
+        round.step()
+        assertEquals("the other way", 90.0, round.heading(1), 0.1)
+    }
+
+    @Test
+    fun aTapBetweenTwoTicksIsNotLost() {
+        val round = apart()
+        round.give(1, PowerUp.SQUARE)
+        round.steer(1, 1)
+        round.steer(1, 0)
+        round.run(60)
+        assertEquals(90.0, round.heading(1), 0.1)
+    }
+
+    @Test
+    fun twoQuickTapsLeaveRoomForTheLine() {
+        val round = apart()
+        round.give(1, PowerUp.SQUARE)
+        repeat(2) {
+            round.steer(1, 1)
+            round.step()
+            round.steer(1, 0)
+            round.step()
+        }
+        assertEquals(emptyList<Crash>(), round.run(40))
+        assertEquals(180.0, round.heading(1), 0.1)
+    }
+
+    @Test
+    fun turningBeforeItBeganDoesNotCount() {
+        val round = apart()
+        round.steer(1, 1)
+        round.steer(1, 0)
+        round.give(1, PowerUp.SQUARE)
+        round.run(20)
+        assertEquals(0.0, round.heading(1), 0.1)
+    }
+
+    @Test
+    fun squareTurnsCanBeReversedToo() {
+        val round = apart()
+        round.give(1, PowerUp.SQUARE)
+        round.give(1, PowerUp.REVERSED)
+        round.steer(1, 1)
+        round.step()
+        assertEquals(270.0, round.heading(1), 0.1)
+    }
+
+    // ---- eraser
+
+    @Test
+    fun anEraserTakesAllLinesAway() {
+        val round = round(Start(1, 300f, 450f, EAST), Start(2, 500f, 100f, SOUTH), Start(3, 200f, 800f, EAST))
+        round.drop(PowerUp.ERASER, 500f, 340f)
+        round.run(90)
+        assertFalse(round.snakes.any { snake -> snake.path.dropLast(20).any { it.pen } })
+        assertEquals("nothing left to hit", emptyList<Crash>(), round.run(80))
+        assertTrue("past the line of 1", round[2].y > 480f)
+        assertEquals("but new lines count", listOf(Crash(2, CrashCause.LINE, 3)), round.run(120))
+    }
+
+    // ---- mystery
+
+    private fun openCrates(powerUps: Set<PowerUp>, snakes: Int = 3) = List(200) { seed ->
+        val starts = List(snakes) { Start(it + 1, 200f, 200f + 250f * it, EAST) }
+        val round = Round(starts, powerUps = powerUps, random = Random(seed), solidLength = noGaps)
+        round.drop(PowerUp.MYSTERY, 230f, 200f)
+        round to List(5) { round.step(); round.picks }.flatten().single()
+    }
+
+    @Test
+    fun aMysteryCanBeAnythingGoodOrBad() {
+        val crates = openCrates(PowerUp.entries.toSet())
+        assertEquals(PowerUp.entries.toSet() - PowerUp.MYSTERY, crates.map { it.second.kind }.toSet())
+        for ((round, pick) in crates) {
+            val affected = round.snakes.filter { pick.kind in it.effects }.map { it.id }
+            val expected = when (pick.target) {
+                Target.SELF -> listOf(1)
+                Target.OTHERS -> listOf(2, 3)
+                Target.EVERYONE -> emptyList()
+            }
+            assertEquals("${pick.kind} for ${pick.target}", expected, affected)
+        }
+        val reversed = crates.map { it.second }.filter { it.kind == PowerUp.REVERSED }.map { it.target }.toSet()
+        assertEquals("may backfire", setOf(Target.SELF, Target.OTHERS), reversed)
+        assertTrue("what is good stays with whoever opened it", crates.none { it.second.kind == PowerUp.THIN && it.second.target != Target.SELF })
+    }
+
+    @Test
+    fun aMysteryHoldsOnlyWhatIsInTheGame() {
+        val some = setOf(PowerUp.MYSTERY, PowerUp.THIN, PowerUp.DARK)
+        assertEquals(some - PowerUp.MYSTERY, openCrates(some).map { it.second.kind }.toSet())
+        assertTrue("on its own it can be anything", openCrates(setOf(PowerUp.MYSTERY)).map { it.second.kind }.toSet().size > 5)
+    }
+
+    @Test
+    fun aloneAMysteryAlwaysHitsWhoeverOpensIt() {
+        assertTrue(openCrates(PowerUp.entries.toSet(), snakes = 1).none { it.second.target == Target.OTHERS })
+    }
+
     // ---- where they come from
 
+    @Test
+    fun onlyChosenKindsAppear() {
+        val chosen = setOf(PowerUp.GHOST, PowerUp.THICK)
+        val kinds = List(30) { seed ->
+            val round = Round(listOf(Start(1, 200f, 100f, EAST), Start(2, 200f, 800f, EAST)), powerUps = chosen, random = Random(seed), solidLength = noGaps)
+            round.run(400)
+            round.items.map { it.kind }
+        }.flatten().toSet()
+        assertEquals(chosen, kinds)
+    }
+
+    @Test
+    fun theyAlsoAppearWhereLinesWereErased() {
+        val round = Round(listOf(Start(1, 80f, 80f, EAST), Start(2, 80f, 800f, EAST)), powerUps = setOf(PowerUp.THIN), random = object : Random() {
+            override fun nextBits(bitCount: Int) = 0
+        }, solidLength = noGaps)
+        round.run(Rules.FIRST_ITEM_TICKS + 60)
+        assertEquals("the only place is on a line", 0, round.items.size)
+        round.drop(PowerUp.ERASER, round[1].x + 10f, round[1].y)
+        round.run(5)
+        assertEquals(1, round.items.size)
+    }
+
     private fun sample(snakes: Int, seconds: Int): List<Round> = List(60) { seed ->
-        Round(List(snakes) { Start(it + 1, 300f, 150f + 150f * it, EAST) }, powerUps = true, random = Random(seed), solidLength = noGaps).also { round ->
+        Round(List(snakes) { Start(it + 1, 300f, 150f + 150f * it, EAST) }, powerUps = PowerUp.entries.toSet(), random = Random(seed), solidLength = noGaps).also { round ->
             repeat(seconds * Rules.TICKS_PER_SECOND) { round.step() }
         }
     }
@@ -248,7 +461,7 @@ class PowerUpTest {
     @Test
     fun theyNeverAppearInFrontOfSomeoneOrOnALine() {
         repeat(60) { seed ->
-            val round = Round(List(4) { Start(it + 1, 200f, 150f + 200f * it, EAST) }, powerUps = true, random = Random(seed), solidLength = noGaps)
+            val round = Round(List(4) { Start(it + 1, 200f, 150f + 200f * it, EAST) }, powerUps = PowerUp.entries.toSet(), random = Random(seed), solidLength = noGaps)
             var known = emptyList<Item>()
             repeat(500) {
                 round.step()
@@ -264,7 +477,7 @@ class PowerUpTest {
 
     @Test
     fun thereAreNeverTooManyAtOnce() {
-        val round = Round(listOf(Start(1, 100f, 100f, EAST), Start(2, 100f, 800f, EAST)), powerUps = true, random = Random(1), solidLength = noGaps)
+        val round = Round(listOf(Start(1, 100f, 100f, EAST), Start(2, 100f, 800f, EAST)), powerUps = PowerUp.entries.toSet(), random = Random(1), solidLength = noGaps)
         repeat(60 * Rules.TICKS_PER_SECOND) {
             round.step()
             assertTrue(round.items.size <= Rules.MAX_ITEMS)
@@ -274,6 +487,6 @@ class PowerUpTest {
     @Test
     fun aloneThereIsNobodyElseToChange() {
         val kinds = sample(snakes = 1, seconds = 8).flatMap { it.items }.map { it.kind }.toSet()
-        assertEquals(PowerUp.entries.filterNot { it.forOthers }.toSet(), kinds)
+        assertEquals(PowerUp.entries.filterNot { it.target == Target.OTHERS }.toSet(), kinds)
     }
 }

@@ -3,7 +3,7 @@
 
 import * as board from "./board.js";
 import { snakes } from "./board.js";
-import { icon, nameOf as nameOfPowerUp } from "./powerups.js";
+import { COUNT as KIND_COUNT, icon, isBad, kindsOff, nameOf as nameOfKind, onKindsChange, updateKinds } from "./powerups.js";
 import { element, hideStandings, loadRecords, metres, readyMark, setResults, showResults, showStandings, snakeMark } from "./results.js";
 import { isMuted, play, setMuted, wake } from "./sound.js";
 import { openWheel, ownerOf, setUpWheel, updateWheel } from "./wheel.js";
@@ -107,6 +107,7 @@ function receive(message) {
     case "round": board.beginRound(message.snakes, message.new, message.items); break;
     case "item": board.addItem(message.i); break;
     case "pick": showPick(message); break;
+    case "erase": showErasure(message); break;
     case "f": for (const [id, x, y, pen] of message.s) board.advance(id, x, y, pen); break;
     case "crash": showCrashes(message.s); break;
     case "results": setResults(message.players); break;
@@ -268,17 +269,23 @@ function showCrashes(list) {
   } else play("tap");
 }
 
-function showPick({ by, item: id }) {
-  const item = board.takeItem(id);
-  if (!item || !player(myId)?.alive) return;
-  const name = nameOfPowerUp(item.kind);
-  if (by === myId) {
-    board.cheer(item.forOthers ? "Others: " + name.toLowerCase() : name);
-    play("pick");
-  } else if (item.forOthers) {
-    board.cheer(name);
-    play("hit");
-  }
+/** A mystery is shown as what it turned out to be, which may be meant for others and still hit whoever opened it. */
+function showPick({ by, item, kind, target }) {
+  board.takeItem(item);
+  if (!player(myId)?.alive) return;
+  const name = nameOfKind(kind);
+  const mine = by === myId;
+  if (target === "everyone") board.cheer(name);
+  else if (mine && target === "others") board.cheer("Others: " + name.toLowerCase());
+  else if (mine !== (target === "others")) board.cheer(name);
+  else return;
+  if (target !== "everyone") play(mine && !(target === "self" && isBad(kind)) ? "pick" : "hit");
+}
+
+function showErasure({ by, x, y, r }) {
+  board.erase(x, y, r);
+  if (board.isWholeBoard(r)) play("wipe");
+  else if (by === myId) play("blast");
 }
 
 // ---------------------------------------------------------------- lobby
@@ -287,14 +294,16 @@ let lobbyShown = "";
 let lobbyIds = new Set();
 
 function drawLobby() {
-  $("settings").hidden = !isHost;
+  $("settings").hidden = $("start").hidden = !isHost;
   for (const input of all("#settings [type=radio]")) input.checked = state[input.name] === input.value;
-  $("power-ups").checked = state.powerUps;
+  updateKinds(state.off, isHost);
+  const kinds = KIND_COUNT - state.off.length;
+  $("kinds").textContent = kinds === KIND_COUNT ? "Power-ups" : (kinds || "No") + (kinds === 1 ? " power-up" : " power-ups");
   const online = state.players.filter((p) => p.online).length;
   $("start").textContent = online > 1 ? "Start match" : "Practise alone";
   const goal = state.target ? "First to " + state.target + " points wins. " : "";
   const pace = { slow: "Slow game. ", normal: "", fast: "Fast game. " }[state.speed];
-  $("lobby-note").textContent = isHost ? goal + readiness() : pace + (state.powerUps ? "" : "No power-ups. ") + goal + "Waiting for " + hostName() + " to start.";
+  $("lobby-note").textContent = isHost ? goal + readiness() : pace + goal + "Waiting for " + hostName() + " to start.";
 
   // Only redrawn when it has changed, so that a colour can be picked with the keyboard.
   const now = JSON.stringify(state.players.map((p) => [p.id, p.name, p.color, p.ready]));
@@ -367,12 +376,14 @@ function drawReady() {
 }
 for (const input of all(".ready input")) input.addEventListener("change", () => send({ t: "ready", on: input.checked }));
 
-$("settings").addEventListener("change", () => {
-  const chosen = Object.fromEntries([...all("#settings [type=radio]:checked")].map((input) => [input.name, input.value]));
-  chosen.powerUps = $("power-ups").checked;
+function changeSettings() {
+  const chosen = Object.fromEntries([...all("#settings :checked")].map((input) => [input.name, input.value]));
+  chosen.off = kindsOff();
   localStorage.settings = JSON.stringify(chosen);
   send({ t: "settings", ...chosen });
-});
+}
+$("settings").addEventListener("change", changeSettings);
+onKindsChange(changeSettings);
 
 for (const id of ["start", "again", "go-on"]) $(id).addEventListener("click", () => send({ t: "start" }));
 for (const button of all("[data-stop]")) button.addEventListener("click", () => send({ t: "stop" }));
@@ -492,8 +503,10 @@ function drawScores(before) {
 /** What is at work on a snake. Each blinks before it wears off. */
 function effectsOf({ effects }) {
   const row = element("div", "effects");
-  for (const kind of new Set(effects.map(([kind]) => kind))) {
-    const ticks = Math.max(...effects.filter((effect) => effect[0] === kind).map((effect) => effect[1]));
+  // Two that do the same, one for this snake and one for the others, look the same too.
+  const longest = new Map();
+  for (const [kind, ticks] of effects) if (ticks > (longest.get(nameOfKind(kind))?.ticks ?? 0)) longest.set(nameOfKind(kind), { kind, ticks });
+  for (const { kind, ticks } of longest.values()) {
     const mark = icon(kind);
     if (state.phase === "playing" && !state.paused) mark.style.animation = "blink .3s " + (ticks / 60 - 1.2) + "s infinite";
     row.append(mark);

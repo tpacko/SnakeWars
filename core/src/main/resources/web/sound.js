@@ -68,6 +68,7 @@ const SOUNDS = {
   point() { tone(660, 0.09, 0.1); tone(990, 0.12, 0.1, 0.07); },
   /** I got a power-up, or someone else's got me. */
   pick() { tone(440, 0.14, 0.14, 0, 880); scratch(2600, 0.06, 0.2); },
+  blast() { scratch(900, 0.3, 0.5, 0, 200); tone(150, 0.24, 0.3, 0, 50, "sine"); },
   hit() { tone(420, 0.26, 0.16, 0, 170, "sawtooth"); },
   round() { [523, 659, 784].forEach((pitch, i) => tone(pitch, 0.2, 0.12, i * 0.09)); },
   match() { [523, 659, 784, 1047, 784, 1047].forEach((pitch, i) => tone(pitch, i === 5 ? 0.6 : 0.2, 0.15, i * 0.12)); },

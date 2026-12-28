@@ -1,6 +1,7 @@
 package com.tpa.snakewars.core
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -10,6 +11,7 @@ import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -27,10 +29,12 @@ interface Connection {
  *
  * Players talk to it in small JSON messages, and it answers the same way:
  * - in: `join` (token, name, favourite color, host key), `turn` (d: -1, 0, 1), `color` (c), `ready` (on),
- *   and from the host `settings` (speed, length, powerUps), `start`, `pause` (on), `stop` and `clearRecords`
+ *   and from the host `settings` (speed, length, off: the power-ups they don't want), `start`, `pause` (on),
+ *   `stop` and `clearRecords`
  * - out: `welcome`, `full`, `state` (whenever anything but positions changes), `round` (all snakes with
  *   the trails they have so far, and all power-ups), `f` (new positions, once per tick), `item` (a new
- *   power-up), `pick` (who got which), `crash` (who, how and into whom) and `results` (when a match has been won)
+ *   power-up), `pick` (who got which, and what it did to whom), `erase` (where lines are gone), `crash`
+ *   (who, how and into whom) and `results` (when a match has been won)
  *
  * Not thread safe: every call must come from the same thread.
  */
@@ -38,7 +42,7 @@ class Room(
     private val hostKey: String,
     private val records: Records = Records(),
     private val random: Random = Random.Default,
-    private var powerUps: Boolean = true,
+    private var powerUps: Set<PowerUp> = PowerUp.entries.toSet(),
     private val starts: (List<Int>) -> List<Start> = { randomStarts(it, Random.Default) },
 ) {
     /** [named] is false if the player didn't give a name and got one from us. */
@@ -99,7 +103,7 @@ class Room(
 
     private fun receiveFromHost(message: JsonObject) {
         when (message.text("t")) {
-            "settings" -> choose(message.text("speed"), message.text("length"), message.flag("powerUps"))
+            "settings" -> choose(message.text("speed"), message.text("length"), message.texts("off"))
             "start" -> when {
                 paused -> Unit
                 phase == Phase.ROUND_OVER -> everyoneIsReady()
@@ -230,11 +234,11 @@ class Room(
         broadcastState()
     }
 
-    private fun choose(speed: String?, length: String?, powerUps: Boolean?) {
+    private fun choose(speed: String?, length: String?, off: List<String>?) {
         if (phase != Phase.LOBBY) return
         this.speed = Speed.entries.find { it.wireName == speed } ?: return
         this.length = MatchLength.entries.find { it.wireName == length } ?: return
-        this.powerUps = powerUps ?: this.powerUps
+        if (off != null) powerUps = PowerUp.entries.filter { it.wireName !in off }.toSet()
         broadcastState()
     }
 
@@ -284,6 +288,7 @@ class Room(
         val crashes = round.step()
         broadcast(frame(moving))
         for (pick in round.picks) broadcast(describe(pick))
+        for (erasure in round.erasures) broadcast(describe(erasure))
         for (item in round.items - itemsBefore.toSet()) broadcast(announce(item))
         if (crashes.isNotEmpty()) score(crashes, round)
         // Something wore off, unless it was replaced by what was picked up.
@@ -371,7 +376,7 @@ class Room(
             put("target", if (phase == Phase.LOBBY) maxOf(0, pointsToWin()) else target)
             put("speed", speed.wireName)
             put("length", length.wireName)
-            put("powerUps", powerUps)
+            putJsonArray("off") { for (kind in PowerUp.entries) if (kind !in powerUps) add(kind.wireName) }
             put("winner", if (phase == Phase.MATCH_OVER) winner else 0)
             putJsonArray("players") {
                 for (seat in seats) addJsonObject {
@@ -426,11 +431,10 @@ class Room(
         putJsonArray("items") { round.items.forEach { add(describe(it)) } }
     }.toString()
 
-    /** As [id, kind, whether it is for the others, x, y]. */
+    /** As [id, kind, x, y]. */
     private fun describe(item: Item) = buildJsonArray {
         add(item.id)
         add(item.kind.wireName)
-        add(item.kind.forOthers)
         add(tenths(item.x))
         add(tenths(item.y))
     }
@@ -444,6 +448,16 @@ class Room(
         put("t", "pick")
         put("by", pick.by)
         put("item", pick.item.id)
+        put("kind", pick.kind.wireName)
+        put("target", pick.target.wireName)
+    }.toString()
+
+    private fun describe(erasure: Erasure) = buildJsonObject {
+        put("t", "erase")
+        put("by", erasure.by)
+        put("x", tenths(erasure.x))
+        put("y", tenths(erasure.y))
+        put("r", erasure.radius)
     }.toString()
 
     /** Crashes as [id, cause, id of the other snake or 0]. */
@@ -507,4 +521,5 @@ private fun parse(text: String): JsonObject? = try {
 
 private fun JsonObject.text(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 private fun JsonObject.number(key: String): Int? = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+private fun JsonObject.texts(key: String): List<String>? = (get(key) as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
 private fun JsonObject.flag(key: String): Boolean? = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull

@@ -26,7 +26,7 @@ class RoomTest {
      * the last player crashes first and player 1 always wins.
      */
     private val lanes: (List<Int>) -> List<Start> = { ids -> ids.map { Start(it, 600f + 200f * it, 100f * it, 0f) } }
-    private var room = Room(HOST_KEY, powerUps = false, starts = lanes)
+    private var room = Room(HOST_KEY, powerUps = emptySet(), starts = lanes)
 
     private val everyone = mutableListOf<Player>()
 
@@ -352,7 +352,7 @@ class RoomTest {
         // Player 3 always crashes first. 1 and 2 take turns winning for six rounds, crash together
         // in the seventh to stand level on the target of 10, and 1 wins the eighth.
         var round = 0
-        room = Room(HOST_KEY, powerUps = false) { ids ->
+        room = Room(HOST_KEY, powerUps = emptySet()) { ids ->
             round++
             ids.map { id ->
                 val x = when {
@@ -863,7 +863,7 @@ class RoomTest {
     @Test
     fun everyoneIsToldHowSomeoneCrashed() {
         // 1 and 3 fly straight on, and 2 turns down into the line of 3.
-        room = Room(HOST_KEY, powerUps = false) { ids -> ids.map { Start(it, if (it == 3) 560f else 600f, 100f * it, 0f) } }
+        room = Room(HOST_KEY, powerUps = emptySet()) { ids -> ids.map { Start(it, if (it == 3) 560f else 600f, 100f * it, 0f) } }
         val host = host()
         val ann = guest("Ann")
         guest("Bob")
@@ -912,7 +912,7 @@ class RoomTest {
     fun whoeverTrapsSomeoneGetsTheCredit() {
         // Every round 2 turns down into the line of 3, and then 3 outlives 1.
         val x = mapOf(1 to 1000f, 2 to 600f, 3 to 560f)
-        room = Room(HOST_KEY, powerUps = false) { ids -> ids.map { Start(it, x.getValue(it), 100f * it, 0f) } }
+        room = Room(HOST_KEY, powerUps = emptySet()) { ids -> ids.map { Start(it, x.getValue(it), 100f * it, 0f) } }
         val host = host()
         val ann = guest("Ann")
         guest("Bob")
@@ -968,7 +968,7 @@ class RoomTest {
     @Test
     fun finishedMatchesGoIntoTheRecords() {
         val records = Records()
-        room = Room(HOST_KEY, records, powerUps = false, starts = lanes)
+        room = Room(HOST_KEY, records, powerUps = emptySet(), starts = lanes)
         val host = host()
         guest("Ann")
         Player("", token = "nameless").join()
@@ -985,7 +985,7 @@ class RoomTest {
     @Test
     fun onlyTheHostCanClearTheRecords() {
         val records = Records()
-        room = Room(HOST_KEY, records, powerUps = false, starts = lanes)
+        room = Room(HOST_KEY, records, powerUps = emptySet(), starts = lanes)
         val host = host()
         val ann = guest("Ann")
         host.choose("normal", "short")
@@ -1024,7 +1024,7 @@ class RoomTest {
         host.start()
         assertEquals(0, host.ofType("round").single().getValue("items").jsonArray.size)
         host.tickUntilTold("item")
-        assertEquals("""[1,"thin",false,80.0,80.0]""", host.ofType("item").single().getValue("i").toString())
+        assertEquals("""[1,"thin",80.0,80.0]""", host.ofType("item").single().getValue("i").toString())
         assertEquals(host.ofType("item"), ann.ofType("item"))
     }
 
@@ -1038,6 +1038,8 @@ class RoomTest {
         val pick = ann.ofType("pick").single()
         assertEquals(host.id, pick.int("by"))
         assertEquals(1, pick.int("item"))
+        assertEquals("thin", pick.text("kind"))
+        assertEquals("self", pick.text("target"))
         assertEquals("""["thin",${PowerUp.THIN.ticks}]""", ann.state.effects(host.id).single().toString())
         assertEquals(0, ann.state.effects(ann.id).size)
     }
@@ -1078,16 +1080,51 @@ class RoomTest {
         assertEquals(0, host.state.effects(host.id).size)
     }
 
+    private val JsonObject.off get() = getValue("off").jsonArray.map { it.jsonPrimitive.content }
+
+    private fun Player.turnOff(kinds: List<String>) =
+        say("""{"t":"settings","speed":"normal","length":"normal","off":[${kinds.joinToString(",") { "\"$it\"" }}]}""")
+
+    @Test
+    fun theHostChoosesWhichPowerUpsThereAre() {
+        roomWithPowerUps()
+        val host = host()
+        val ann = guest("Ann")
+        assertEquals(emptyList<String>(), ann.state.off)
+        ann.turnOff(listOf("thin"))
+        assertEquals("only the host", emptyList<String>(), ann.state.off)
+        host.turnOff(listOf("thin", "nonsense"))
+        assertEquals(listOf("thin"), ann.state.off)
+        host.say("""{"t":"settings","speed":"slow","length":"normal"}""")
+        assertEquals("unless it says otherwise", listOf("thin"), ann.state.off)
+        host.start()
+        host.tickUntilTold("item")
+        assertEquals("the first one left", "fast", host.ofType("item").first().getValue("i").jsonArray[1].jsonPrimitive.content)
+    }
+
     @Test
     fun theHostCanPlayWithoutPowerUps() {
         roomWithPowerUps()
         val host = host()
-        assertTrue(host.state.flag("powerUps"))
-        host.say("""{"t":"settings","speed":"normal","length":"normal","powerUps":false}""")
-        assertFalse(host.state.flag("powerUps"))
+        host.turnOff(PowerUp.entries.map { it.wireName })
         host.start()
         host.tickUntil("roundOver")
         assertEquals(0, host.ofType("item").size)
+    }
+
+    @Test
+    fun everyoneSeesWhereLinesWereErased() {
+        roomWithPowerUps()
+        val host = host()
+        host.turnOff(PowerUp.entries.map { it.wireName } - "eraser")
+        host.start()
+        host.tickUntilTold("erase")
+        val erase = host.ofType("erase").single()
+        assertEquals(1, erase.int("by"))
+        assertTrue("the whole board", erase.getValue("r").jsonPrimitive.float > Rules.ARENA_WIDTH)
+        assertEquals("after the last positions", listOf("f", "pick", "erase", "state"), host.messages.takeLast(4).map { it.text("t") })
+        val path = guest("Late").ofType("round").single().getValue("snakes").jsonArray[0].jsonArray[4].jsonArray
+        assertTrue(path.indices.filter { it % 3 == 2 }.all { path.number(it) == 0f })
     }
 
     @Test
