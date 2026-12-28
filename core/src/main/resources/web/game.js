@@ -1,0 +1,584 @@
+// The page every player sees, both in a browser and inside the Android app. It only draws what the
+// host sends and reports which way this player is turning; the host decides everything else.
+
+import * as board from "./board.js";
+import { snakes } from "./board.js";
+import { icon, nameOf as nameOfPowerUp } from "./powerups.js";
+import { element, hideStandings, loadRecords, metres, readyMark, setResults, showResults, showStandings, snakeMark } from "./results.js";
+import { isMuted, play, setMuted, wake } from "./sound.js";
+import { openWheel, ownerOf, setUpWheel, updateWheel } from "./wheel.js";
+
+const $ = (id) => document.getElementById(id);
+const all = (selector) => document.querySelectorAll(selector);
+const params = new URLSearchParams(location.search);
+const hostKey = params.get("host");
+const inApp = params.has("app"); // The app is already fullscreen and landscape.
+const touch = matchMedia("(pointer: coarse)").matches;
+const COLOR_NAMES = ["Yellow", "Red", "Blue", "White", "Pink", "Green", "Purple", "Orange"];
+const HUD_HEIGHT = 48;
+
+let myId = 0;
+let isHost = false;
+let state = null;
+let joined = false;
+let palette = []; // The colours the host gives out.
+let picked = false; // Whether this player has chosen a colour since the page was opened.
+
+const player = (id) => state?.players.find((p) => p.id === id);
+const nameOf = (id) => player(id)?.name ?? "";
+const hostName = () => state.players.find((p) => p.host)?.name ?? "the host";
+const screenName = () => document.body.dataset.screen;
+
+// ---------------------------------------------------------------- connection
+
+let socket = null;
+let retryTimer = 0;
+let lastHeard = 0;
+
+// Kept per tab, so two tabs on one PC are two players. (crypto.randomUUID needs https, which a phone can't offer.)
+const token = sessionStorage.token ||= Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
+
+function connect() {
+  clearTimeout(retryTimer);
+  const ws = new WebSocket("ws://" + location.host + "/ws");
+  socket = ws;
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ t: "join", token, name: $("name").value, color: localStorage.color, ...(hostKey && { host: hostKey }) }));
+    lastTurn = 0;
+    sendTurn();
+  };
+  ws.onmessage = (event) => {
+    if (socket !== ws) return;
+    lastHeard = performance.now();
+    receive(JSON.parse(event.data));
+  };
+  ws.onclose = () => {
+    if (socket !== ws) return;
+    socket = null;
+    if (!joined) return;
+    $("offline").hidden = false;
+    retryTimer = setTimeout(connect, 1000);
+  };
+}
+
+function send(message) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+}
+
+function reconnectNow() {
+  if (!joined) return;
+  const old = socket;
+  socket = null;
+  old?.close();
+  connect();
+}
+
+// A phone that was asleep, or a Wi-Fi that vanished, may never report that the link is gone.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && (!socket || socket.readyState > WebSocket.OPEN)) reconnectNow();
+});
+setInterval(() => {
+  const running = state && !state.paused && (state.phase === "countdown" || state.phase === "playing");
+  if (running && socket?.readyState === WebSocket.OPEN && performance.now() - lastHeard > 3000) reconnectNow();
+}, 1000);
+
+function receive(message) {
+  switch (message.t) {
+    case "welcome":
+      myId = message.id;
+      isHost = message.host;
+      board.setArena(message);
+      palette = message.colors;
+      setUpWheel(message.colorDistance, pickColor);
+      joined = true;
+      sessionStorage.joined = "1";
+      $("offline").hidden = true;
+      if (isHost && localStorage.settings) send({ t: "settings", ...JSON.parse(localStorage.settings) });
+      break;
+    case "full":
+      joined = false;
+      delete sessionStorage.joined;
+      $("offline").hidden = true;
+      $("join-note").textContent = "This game already has 5 players. Try again when someone leaves.";
+      state = null;
+      show("join");
+      break;
+    case "state": update(message); break;
+    case "round": board.beginRound(message.snakes, message.new, message.items); break;
+    case "item": board.addItem(message.i); break;
+    case "pick": showPick(message); break;
+    case "f": for (const [id, x, y, pen] of message.s) board.advance(id, x, y, pen); break;
+    case "crash": showCrashes(message.s); break;
+    case "results": setResults(message.players); break;
+  }
+}
+
+// ---------------------------------------------------------------- joining
+
+$("name").value = params.get("name") ?? localStorage.name ?? "";
+for (const text of all("[data-steering]")) {
+  text.textContent = touch ? "Hold the left or right side of the screen to turn." : "Hold the left or right arrow key to turn.";
+}
+if (touch) document.body.dataset.touch = "";
+
+function join() {
+  joined = true;
+  connect();
+}
+
+$("join-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  localStorage.name = $("name").value;
+  $("join-note").textContent = "";
+  $("name").blur();
+  goFullscreen();
+  join();
+});
+
+// Phones only: there the browser's bars take a good part of the screen.
+const canFullscreen = touch && !inApp && document.fullscreenEnabled;
+const installed = matchMedia("(display-mode: standalone)").matches || navigator.standalone;
+$("howto-fullscreen").hidden = !(touch && !inApp && !canFullscreen && !installed);
+
+function goFullscreen() {
+  if (!canFullscreen || document.fullscreenElement) return;
+  document.documentElement.requestFullscreen({ navigationUI: "hide" })
+    .then(() => screen.orientation?.lock?.("landscape"))
+    .catch(() => {}); // Playable without it, and the next tap tries again.
+}
+addEventListener("pointerup", () => { if (joined) goFullscreen(); });
+
+// ---------------------------------------------------------------- following the game
+
+function show(name) {
+  if (screenName() === name) return;
+  document.body.dataset.screen = name;
+  if (name === "game") layout();
+}
+
+let nextScreen = 0; // Timers that show the scores once everyone has seen the last crash.
+let scoresBefore = new Map();
+const LOOK_MS = 900; // Time to see the last crash. Taps before that were meant for steering.
+let askingSince = 0; // When this player could first say that they are ready for the next round.
+
+function update(next) {
+  const before = state;
+  state = next;
+  clearTimeout(nextScreen);
+  board.update(state, myId);
+  updateWheel(state.players, myId);
+  if (picked && player(myId)) localStorage.color = player(myId).color;
+  drawLobby();
+  drawReady();
+  drawScores(before);
+  drawCaption();
+  $("paused").hidden = !(state.paused && isHost);
+  $("hints").hidden = !(state.phase === "countdown" && state.round === 1 && !state.paused && state.players.some((p) => p.id === myId && p.alive));
+
+  const started = state.phase === "countdown" && before?.phase !== "countdown" && before?.phase !== "playing";
+  if (started) {
+    scoresBefore = new Map(state.players.map((p) => [p.id, p.score]));
+    for (const dialog of all("dialog[open]")) dialog.close(); // Nobody should miss the start while reading.
+  }
+  if (state.phase !== "roundOver" || state.paused) {
+    hideStandings();
+    $("between").hidden = true;
+  }
+  askingSince = state.phase === "roundOver" ? askingSince || performance.now() + (before?.phase === "playing" ? LOOK_MS : 0) : 0;
+  const justEnded = before?.phase === "playing";
+
+  switch (state.phase) {
+    case "lobby":
+      board.clear();
+      show("lobby");
+      break;
+    case "matchOver":
+      if (justEnded) nextScreen = setTimeout(finish, 2500);
+      else finish();
+      break;
+    case "roundOver":
+      show("game");
+      if (!state.paused) nextScreen = setTimeout(askWhoIsReady, askingSince - performance.now());
+      break;
+    default:
+      show("game");
+  }
+  makeSounds(before, justEnded);
+}
+
+// ---------------------------------------------------------------- between rounds
+
+/** The board stays until everyone has tapped the screen. */
+function askWhoIsReady() {
+  if (state.target) showStandings(state, scoresBefore);
+  const others = state.players.filter((p) => p.online && !p.ready && p.id !== myId).map((p) => p.name);
+  const ready = player(myId)?.ready;
+  const ask = (touch ? "Tap the screen" : "Click or press Space") + (state.target ? " when you're ready" : " to go again");
+  $("ready-note").textContent = !ready ? ask : others.length ? "Waiting for " + others.join(", ").replace(/, ([^,]*)$/, " and $1") : "";
+  $("go-on").hidden = !(isHost && ready && others.length);
+  $("between").hidden = !$("ready-note").textContent;
+}
+
+function readyForNextRound() {
+  if (state?.phase !== "roundOver" || state.paused || performance.now() < askingSince || player(myId)?.ready) return;
+  play("tap");
+  send({ t: "ready", on: true });
+}
+
+function makeSounds(before, justEnded) {
+  if (state.paused) return;
+  if (state.phase === "countdown" && (before?.phase !== "countdown" || before.count !== state.count || before.paused)) play("count");
+  if (state.phase === "playing" && before?.phase === "countdown") play("go");
+  if (!justEnded || !state.target) return;
+  if (state.phase === "matchOver" && state.winner === myId) play("match");
+  else if (player(myId)?.alive) play("round");
+}
+
+function finish() {
+  if (screenName() !== "results") {
+    show("results");
+    showResults(state, myId);
+  }
+  $("again").hidden = !isHost;
+  $("results").querySelector("[data-stop]").hidden = !isHost;
+  $("results-note").textContent = isHost ? readiness() : "Waiting for " + hostName() + " to start again";
+}
+
+function showCrashes(list) {
+  const out = new Set(list.map(([id]) => id));
+  let pairs = 0;
+  for (const [id, cause, by] of list) {
+    const name = nameOf(id);
+    let text = {
+      left: name + " left",
+      wall: name + " hit the wall",
+      own: name + " hit their own line",
+      line: name + " hit " + nameOf(by) + "'s line",
+      head: name + " and " + nameOf(by) + " collided",
+    }[cause];
+    if (cause === "head" && out.has(by) && pairs++ % 2) text = ""; // Both are in the list, but it was one crash.
+    board.crash(id, text);
+  }
+  if (out.has(myId)) {
+    play("crash");
+    navigator.vibrate?.(80);
+  } else if (player(myId)?.alive && state.target) {
+    board.cheer("+" + list.length);
+    play("point");
+  } else play("tap");
+}
+
+function showPick({ by, item: id }) {
+  const item = board.takeItem(id);
+  if (!item || !player(myId)?.alive) return;
+  const name = nameOfPowerUp(item.kind);
+  if (by === myId) {
+    board.cheer(item.forOthers ? "Others: " + name.toLowerCase() : name);
+    play("pick");
+  } else if (item.forOthers) {
+    board.cheer(name);
+    play("hit");
+  }
+}
+
+// ---------------------------------------------------------------- lobby
+
+let lobbyShown = "";
+let lobbyIds = new Set();
+
+function drawLobby() {
+  $("settings").hidden = !isHost;
+  for (const input of all("#settings [type=radio]")) input.checked = state[input.name] === input.value;
+  $("power-ups").checked = state.powerUps;
+  const online = state.players.filter((p) => p.online).length;
+  $("start").textContent = online > 1 ? "Start match" : "Practise alone";
+  const goal = state.target ? "First to " + state.target + " points wins. " : "";
+  const pace = { slow: "Slow game. ", normal: "", fast: "Fast game. " }[state.speed];
+  $("lobby-note").textContent = isHost ? goal + readiness() : pace + (state.powerUps ? "" : "No power-ups. ") + goal + "Waiting for " + hostName() + " to start.";
+
+  // Only redrawn when it has changed, so that a colour can be picked with the keyboard.
+  const now = JSON.stringify(state.players.map((p) => [p.id, p.name, p.color, p.ready]));
+  if (now === lobbyShown) return;
+  lobbyShown = now;
+  const rows = state.players.map((p) => {
+    const row = element("li");
+    row.append(snakeMark(p.color, lobbyIds.has(p.id) ? "" : "new"), element("span", "name", p.name));
+    const tag = p.id === myId ? "you" : p.host ? "host" : "";
+    if (tag) row.append(element("span", "tag", tag));
+    if (!p.host) row.append(readyMark(p.ready));
+    if (p.id === myId) row.append(colorPicker(p.color));
+    return row;
+  });
+  if (rows.length < 5) {
+    const row = element("li", "empty");
+    row.append(snakeMark(0), element("span", "name", rows.length === 1 ? "Waiting for others to join" : "Room for " + (5 - rows.length) + " more"));
+    rows.push(row);
+  }
+  const focused = document.activeElement?.dataset.color;
+  $("lobby-players").replaceChildren(...rows);
+  if (focused) $("lobby-players").querySelector("[aria-pressed=true]")?.focus();
+  lobbyIds = new Set(state.players.map((p) => p.id));
+}
+
+function pickColor(color) {
+  picked = true;
+  send({ t: "color", c: color });
+}
+
+/** A few colours at a tap, and the circle for any other. */
+function colorPicker(mine) {
+  const picker = element("div", "colors");
+  const add = (color, label, onClick) => {
+    const button = element("button");
+    button.dataset.color = color;
+    button.style.setProperty("--color", color);
+    button.setAttribute("aria-label", label);
+    button.addEventListener("click", onClick);
+    picker.append(button);
+    return button;
+  };
+  palette.forEach((color, i) => {
+    const owner = ownerOf(color);
+    const button = add(color, COLOR_NAMES[i] + (owner ? ", taken by " + owner.name : ""), () => pickColor(color));
+    button.setAttribute("aria-pressed", color === mine);
+    button.disabled = owner;
+  });
+  const any = add(palette.includes(mine) ? "transparent" : mine, "Any colour", openWheel);
+  any.classList.add("any");
+  any.setAttribute("aria-pressed", !palette.includes(mine));
+  return picker;
+}
+
+// ---------------------------------------------------------------- ready
+
+/** For the host, who can start either way. */
+function readiness() {
+  const guests = state.players.filter((p) => p.online && !p.host);
+  const ready = guests.filter((p) => p.ready).length;
+  if (!guests.length) return "";
+  return ready === guests.length ? "Everyone is ready." : ready + " of " + guests.length + " ready.";
+}
+
+function drawReady() {
+  for (const label of all(".ready")) {
+    label.hidden = isHost;
+    label.querySelector("input").checked = player(myId)?.ready;
+  }
+}
+for (const input of all(".ready input")) input.addEventListener("change", () => send({ t: "ready", on: input.checked }));
+
+$("settings").addEventListener("change", () => {
+  const chosen = Object.fromEntries([...all("#settings [type=radio]:checked")].map((input) => [input.name, input.value]));
+  chosen.powerUps = $("power-ups").checked;
+  localStorage.settings = JSON.stringify(chosen);
+  send({ t: "settings", ...chosen });
+});
+
+for (const id of ["start", "again", "go-on"]) $(id).addEventListener("click", () => send({ t: "start" }));
+for (const button of all("[data-stop]")) button.addEventListener("click", () => send({ t: "stop" }));
+
+let shownUrl = null;
+async function refreshInvitation() {
+  if (screenName() !== "lobby") return;
+  let urls;
+  try {
+    urls = (await (await fetch("/info")).json()).urls;
+  } catch {
+    return; // The connection notice covers this.
+  }
+  const url = urls[0] ?? "";
+  if (url === shownUrl) return;
+  shownUrl = url;
+  $("qr").hidden = !url;
+  if (url) $("qr").src = "/qr.svg?" + encodeURIComponent(url);
+  $("address").textContent = url
+    ? "Scan to join, or open " + urls.map((u) => u.replace("http://", "")).join(" or ")
+    : "Connect to Wi-Fi or turn on your hotspot, so others can join.";
+}
+setInterval(refreshInvitation, 2000);
+new MutationObserver(refreshInvitation).observe(document.body, { attributeFilter: ["data-screen"] });
+
+// ---------------------------------------------------------------- dialogs and sound
+
+for (const button of all("[data-open]")) {
+  button.addEventListener("click", async () => {
+    const dialog = $(button.dataset.open);
+    if (dialog === $("records")) $("clear-records").hidden = !(await loadRecords()) || !isHost;
+    dialog.showModal();
+  });
+}
+for (const dialog of all("dialog")) {
+  dialog.addEventListener("click", ({ target, clientX: x, clientY: y }) => {
+    const box = dialog.getBoundingClientRect();
+    const inside = x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+    if (target === dialog && !inside) dialog.close();
+  });
+  dialog.addEventListener("close", askAgain);
+}
+
+// Clearing can't be undone, so it takes two taps.
+let askTimer = 0;
+function askAgain() {
+  clearTimeout(askTimer);
+  $("clear-records").classList.remove("sure");
+  $("clear-records").textContent = "Clear all";
+}
+$("clear-records").addEventListener("click", async () => {
+  if (!$("clear-records").classList.contains("sure")) {
+    $("clear-records").classList.add("sure");
+    $("clear-records").textContent = "Tap again to delete all records";
+    askTimer = setTimeout(askAgain, 4000);
+    return;
+  }
+  askAgain();
+  send({ t: "clearRecords" });
+  await new Promise((done) => setTimeout(done, 150));
+  $("clear-records").hidden = !(await loadRecords());
+});
+
+function drawSoundButtons() {
+  const muted = isMuted();
+  for (const button of all("[data-sound]")) {
+    button.setAttribute("aria-label", muted ? "Turn sound on" : "Turn sound off");
+    if (button.classList.contains("icon")) {
+      button.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 9.5V14.5H7.5L12 18.5V5.5L7.5 9.5Z"/>' +
+        (muted ? '<path d="M16 9.5L21 14.5M21 9.5L16 14.5"/>' : '<path d="M15.5 9.5C16.8 11 16.8 13 15.5 14.5M18.5 7C21 10 21 14 18.5 17"/>') + "</svg>";
+    } else button.textContent = muted ? "Sound is off" : "Sound is on";
+  }
+}
+for (const button of all("[data-sound]")) {
+  button.addEventListener("click", () => {
+    setMuted(!isMuted());
+    drawSoundButtons();
+    play("point");
+  });
+}
+drawSoundButtons();
+for (const type of ["pointerdown", "keydown"]) addEventListener(type, wake, true);
+wake();
+
+// ---------------------------------------------------------------- the arena and what surrounds it
+
+function layout() {
+  const ratio = board.ratio();
+  const beside = innerWidth / innerHeight > ratio * 1.1; // Room for scores next to the arena?
+  const top = beside ? 0 : HUD_HEIGHT;
+  const width = Math.floor(Math.min(innerWidth, (innerHeight - top) * ratio));
+  const height = Math.floor(width / ratio);
+  const left = Math.floor((innerWidth - width) / 2);
+  const y = top + Math.floor((innerHeight - top - height) / 2);
+  board.place(left, y, width);
+  $("game").className = "screen " + (beside ? "beside" : "above");
+  $("scores").style.width = beside ? Math.max(48, left - 20) + "px" : "";
+  $("caption").style.left = left + width / 2 + "px";
+  $("caption").style.top = y + height * 0.18 + "px";
+}
+addEventListener("resize", () => { if (screenName() === "game") layout(); });
+
+function drawScores(before) {
+  const rows = state.players.map((p) => {
+    const old = before?.players.find((b) => b.id === p.id);
+    const row = element("li", [!p.alive && "out", old && p.score > old.score && "up"].filter(Boolean).join(" "));
+    row.style.color = p.color;
+    if (state.target) row.append(element("div", "points", p.score));
+    row.append(element("div", "name", p.name), effectsOf(p));
+    return row;
+  });
+  if (state.target) rows.push(element("li", "goal", "First to " + state.target));
+  $("scores").replaceChildren(...rows);
+  $("pause").hidden = !isHost;
+}
+
+/** What is at work on a snake. Each blinks before it wears off. */
+function effectsOf({ effects }) {
+  const row = element("div", "effects");
+  for (const kind of new Set(effects.map(([kind]) => kind))) {
+    const ticks = Math.max(...effects.filter((effect) => effect[0] === kind).map((effect) => effect[1]));
+    const mark = icon(kind);
+    if (state.phase === "playing" && !state.paused) mark.style.animation = "blink .3s " + (ticks / 60 - 1.2) + "s infinite";
+    row.append(mark);
+  }
+  return row;
+}
+
+function drawCaption() {
+  let text = "";
+  if (state.paused) text = isHost ? "" : "Paused by " + hostName();
+  else if (state.waiting) text = "Waiting for others to come back";
+  else if (state.phase === "matchOver") text = (state.winner === myId ? "You win" : nameOf(state.winner) + " wins") + " the match";
+  else if (state.phase === "roundOver" && !state.target) text = practiceResult();
+  else if (state.phase === "playing" && player(myId) && !snakes.has(myId)) text = "You're in from the next round";
+  $("caption").textContent = text;
+}
+
+function practiceResult() {
+  const length = board.lengthOf(myId);
+  const best = Number(localStorage.best) || 0;
+  if (length > best) localStorage.best = length;
+  return "Your line was " + metres(length) + " long" + (length < best ? ". Your best is " + metres(best) : best ? ", your best yet" : "");
+}
+
+// The space bar should not press them again, because it also says "ready".
+$("tools").addEventListener("click", () => document.activeElement.blur());
+
+const pause = (on) => send({ t: "pause", on });
+$("pause").addEventListener("click", () => pause(true));
+$("resume").addEventListener("click", () => pause(false));
+
+// ---------------------------------------------------------------- steering
+
+const held = []; // What is pressed right now, latest last. The latest one decides.
+let lastTurn = 0;
+
+function sendTurn() {
+  const turn = held.length ? held[held.length - 1].side : 0;
+  $("hints").dataset.turn = turn;
+  if (turn === lastTurn) return;
+  lastTurn = turn;
+  send({ t: "turn", d: turn });
+}
+function press(key, side) {
+  if (held.some((h) => h.key === key)) return;
+  held.push({ key, side });
+  sendTurn();
+}
+function release(key) {
+  const index = held.findIndex((h) => h.key === key);
+  if (index < 0) return;
+  held.splice(index, 1);
+  sendTurn();
+}
+
+const isControl = (target) => target.closest("button, #paused");
+$("game").addEventListener("pointerdown", (event) => {
+  if (isControl(event.target)) return;
+  press(event.pointerId, event.clientX < innerWidth / 2 ? -1 : 1);
+  readyForNextRound();
+});
+for (const type of ["pointerup", "pointercancel"]) addEventListener(type, (event) => release(event.pointerId));
+
+const KEYS = { ArrowLeft: -1, KeyA: -1, ArrowRight: 1, KeyD: 1 };
+addEventListener("keydown", (event) => {
+  if (event.repeat || document.querySelector("dialog[open]")) return;
+  if (screenName() === "game") {
+    if (event.code in KEYS) {
+      event.preventDefault();
+      press(event.code, KEYS[event.code]);
+    } else if (event.code === "Escape" && isHost) pause(!state.paused);
+    else if ((event.code === "Space" || event.code === "Enter") && !isControl(event.target)) readyForNextRound();
+  } else if (event.code === "Enter" && isHost && event.target === document.body) send({ t: "start" });
+});
+addEventListener("keyup", (event) => release(event.code));
+addEventListener("blur", () => { held.length = 0; sendTurn(); });
+addEventListener("contextmenu", (event) => { if (event.target !== $("name")) event.preventDefault(); });
+// iOS ignores touch-action for some gestures, such as the double-tap zoom.
+$("game").addEventListener("touchstart", (event) => { if (!isControl(event.target)) event.preventDefault(); }, { passive: false });
+for (const hint of all("#hints p")) {
+  const side = hint.dataset.side === "1" ? "right" : "left";
+  hint.querySelector("span").textContent = touch ? "Hold here to turn " + side : "Hold the " + side + " arrow key";
+}
+
+// ---------------------------------------------------------------- start
+
+// The page was reloaded in the middle of a game, or the app has already asked for the name.
+if (sessionStorage.joined || (inApp && params.has("name"))) join();

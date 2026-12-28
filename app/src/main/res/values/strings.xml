@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">SnakeWars</string>
+
+    <string name="your_name">Your name</string>
+    <string name="host">Host a game</string>
+    <string name="join">Join a game</string>
+    <string name="menu_hint">Only the host needs this app. Others can join in a browser on the same Wi-Fi.</string>
+    <string name="problem_hosting">The game couldn\'t start. Close other apps that share files or screens, then try again.</string>
+    <string name="problem_unreachable">Couldn\'t reach that game. Check that you\'re on the same Wi-Fi as the host, then try again.</string>
+
+    <string name="looking">Looking for games…</string>
+    <string name="looking_hint">Ask someone on this Wi-Fi to tap Host a game.</string>
+    <string name="found">Tap a game to join</string>
+    <string name="game_of">%s\'s game</string>
+    <string name="address">Address</string>
+    <string name="address_hint">Or type the address from the host\'s screen</string>
+    <string name="address_wrong">It should look like 192.168.1.23:8080</string>
+    <string name="join_typed">Join</string>
+    <string name="back">Back</string>
+
+    <string name="leave">Leave the game?</string>
+    <string name="leave_yes">Leave</string>
+    <string name="leave_hosting">End the game for everyone?</string>
+    <string name="leave_hosting_detail">You\'re hosting, so nobody can play on without you.</string>
+    <string name="leave_hosting_yes">End game</string>
+    <string name="keep_playing">Keep playing</string>
+</resources>

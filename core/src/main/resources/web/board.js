@@ -1,0 +1,377 @@
+// Draws the arena: the lines on one canvas that is only ever added to, everything that moves on another.
+// Lengths are arena units, so the picture is the same on every screen.
+
+import { drawItem } from "./powerups.js";
+import { play } from "./sound.js";
+
+const trailsCanvas = document.getElementById("trails");
+const headsCanvas = document.getElementById("heads");
+const trails = trailsCanvas.getContext("2d", { alpha: false });
+const heads = headsCanvas.getContext("2d");
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const styles = getComputedStyle(document.documentElement);
+const ink = (name) => styles.getPropertyValue("--" + name).trim();
+const BOARD = ink("board");
+const EDGE = ink("edge");
+const CHALK = ink("chalk");
+const DUST = ink("dust");
+const ITEM_COLORS = { own: ink("snake-6"), others: ink("snake-2"), icon: ink("surround") };
+
+const texture = new Image();
+texture.src = "/board.webp";
+texture.onload = () => redrawTrails();
+
+const WIPE_MS = 780;
+const LABEL_MS = 1700;
+const DUST_MS = 700;
+const POP_MS = 220;
+
+let arena = { width: 1600, height: 900, radius: 5, itemRadius: 26 };
+let scale = 1;
+let state = null;
+let myId = 0;
+let wipeStarted = 0; // While the eraser is at work, the old lines are still on the canvas.
+
+/**
+ * id -> { id, x, y, angle, pen, radius, joined, path: [x, y, pen, ...], color }.
+ * A pen is half the width of the line, or 0 in a gap. [joined] counts the steps drawn since the last gap.
+ */
+export const snakes = new Map();
+const items = new Map(); // id -> { kind, forOthers, x, y, at, taken }
+let wallsOpenUntil = 0; // For this player's snake.
+const labels = []; // { text, x, y, color, at }
+const dust = []; // { x, y, vx, vy, size, color, at }
+
+export function setArena(size) {
+  arena = size;
+}
+
+/** Fits the arena into the given box and returns where it ended up. */
+export function place(left, top, width) {
+  const height = Math.floor((width * arena.height) / arena.width);
+  const dpr = Math.min(devicePixelRatio || 1, 3);
+  for (const canvas of [trailsCanvas, headsCanvas]) {
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.cssText = `left:${left}px;top:${top}px;width:${width}px;height:${height}px`;
+  }
+  scale = trailsCanvas.width / arena.width;
+  redrawTrails();
+  requestDraw();
+}
+export const ratio = () => arena.width / arena.height;
+
+export function update(nextState, id) {
+  state = nextState;
+  myId = id;
+  const walls = state.players.find((p) => p.id === id)?.effects.find(([kind]) => kind === "walls");
+  wallsOpenUntil = walls ? performance.now() + walls[1] * 1000 / 60 : 0;
+  requestDraw();
+}
+
+export function beginRound(list, isNew, lying) {
+  const wipe = isNew && snakes.size > 0 && !calm;
+  snakes.clear();
+  labels.length = dust.length = 0;
+  for (const [id, x, y, angle, path, color] of list) {
+    let radius = arena.radius;
+    for (let i = 2; i < path.length; i += 3) radius = path[i] || radius;
+    snakes.set(id, { id, x, y, angle, pen: path[path.length - 1], radius, joined: 0, path, color });
+  }
+  items.clear();
+  lying.forEach(addItem);
+  if (wipe) {
+    wipeStarted = performance.now();
+    play("wipe");
+  } else redrawTrails();
+  requestDraw();
+}
+
+/** A clean board, for when a match is over. */
+export function clear() {
+  snakes.clear();
+  items.clear();
+  labels.length = dust.length = 0;
+  redrawTrails();
+}
+
+/** Whether a snake went through a wall between these two places, and came out across the board. */
+const jumps = (fromX, fromY, x, y) => Math.abs(x - fromX) > arena.width / 2 || Math.abs(y - fromY) > arena.height / 2;
+
+export function advance(id, x, y, pen) {
+  const snake = snakes.get(id);
+  if (!snake) return;
+  if (wipeStarted) redrawTrails(); // The page was asleep during the countdown.
+  const jumped = jumps(snake.x, snake.y, x, y);
+  if (pen) {
+    snake.joined = snake.pen && !jumped ? snake.joined + 1 : 0;
+    trails.strokeStyle = snake.color;
+    trails.lineWidth = pen * 2;
+    trails.beginPath();
+    trails.moveTo(x - 0.01, y);
+    // Goes over the last few steps again, or else the round ends of all these short lines would show as beads.
+    for (let i = 1; i <= Math.min(3, snake.joined); i++) trails.lineTo(snake.path[snake.path.length - 3 * i], snake.path[snake.path.length - 3 * i + 1]);
+    trails.stroke();
+    snake.radius = pen;
+  }
+  if (!jumped && (x !== snake.x || y !== snake.y)) snake.angle = Math.atan2(y - snake.y, x - snake.x);
+  snake.x = x;
+  snake.y = y;
+  snake.pen = pen;
+  snake.path.push(x, y, pen);
+  requestDraw();
+}
+
+export function addItem([id, kind, forOthers, x, y]) {
+  items.set(id, { kind, forOthers, x, y, at: performance.now(), taken: false });
+  requestDraw();
+}
+
+/** Someone got it. Returns what it was. */
+export function takeItem(id) {
+  const item = items.get(id);
+  if (!item) return null;
+  item.taken = true;
+  item.at = performance.now();
+  requestDraw();
+  return item;
+}
+
+/** Marks a crash where it happened. An empty text only raises the dust. */
+export function crash(id, text) {
+  const snake = snakes.get(id);
+  if (!snake) return;
+  const at = performance.now();
+  if (text) labels.push({ text, x: snake.x, y: snake.y, color: snake.color, at, above: 40 });
+  if (!calm) {
+    for (let i = 0; i < 16; i++) {
+      const direction = Math.random() * 2 * Math.PI;
+      const speed = 30 + Math.random() * 110;
+      dust.push({ x: snake.x, y: snake.y, vx: Math.cos(direction) * speed, vy: Math.sin(direction) * speed, size: 2 + Math.random() * 5, color: snake.color, at });
+    }
+  }
+  requestDraw();
+}
+
+/** How long a snake's line is by now, gaps included. */
+export function lengthOf(id) {
+  const path = snakes.get(id)?.path ?? [];
+  let length = 0;
+  for (let i = 3; i < path.length; i += 3) {
+    if (!jumps(path[i - 3], path[i - 2], path[i], path[i + 1])) length += Math.hypot(path[i] - path[i - 3], path[i + 1] - path[i - 2]);
+  }
+  return length;
+}
+
+/** A small text beside this player's own snake, on the side away from its line. */
+export function cheer(text) {
+  const snake = snakes.get(myId);
+  if (!snake) return;
+  const across = snake.angle + Math.PI / 2;
+  labels.push({ text, x: snake.x + Math.cos(across) * 46, y: snake.y + Math.sin(across) * 46, color: CHALK, at: performance.now(), above: 0 });
+}
+
+function cleanBoard(x, y, width, height) {
+  trails.save();
+  trails.setTransform(1, 0, 0, 1, 0, 0);
+  trails.beginPath();
+  trails.rect(x * scale, y * scale, width * scale, height * scale);
+  trails.clip();
+  trails.fillStyle = BOARD;
+  trails.fillRect(0, 0, trailsCanvas.width, trailsCanvas.height);
+  if (texture.complete && texture.naturalWidth) trails.drawImage(texture, 0, 0, trailsCanvas.width, trailsCanvas.height);
+  trails.restore();
+  trails.strokeStyle = EDGE;
+  trails.lineWidth = 3;
+  trails.strokeRect(1.5, 1.5, arena.width - 3, arena.height - 3);
+}
+
+function redrawTrails() {
+  wipeStarted = 0;
+  trails.setTransform(scale, 0, 0, scale, 0, 0);
+  trails.lineCap = trails.lineJoin = "round";
+  cleanBoard(0, 0, arena.width, arena.height);
+  for (const { path, color } of snakes.values()) {
+    trails.strokeStyle = color;
+    let width = 0;
+    for (let i = 0; i < path.length; i += 3) {
+      const [x, y, pen] = [path[i], path[i + 1], path[i + 2]];
+      if (!pen) continue;
+      if (pen !== width) {
+        if (width) trails.stroke();
+        trails.beginPath();
+        trails.lineWidth = pen * 2;
+        width = pen;
+      }
+      const joined = path[i - 1] && !jumps(path[i - 3], path[i - 2], x, y);
+      trails.moveTo(joined ? path[i - 3] : x - 0.01, joined ? path[i - 2] : y);
+      trails.lineTo(x, y);
+    }
+    if (width) trails.stroke();
+  }
+}
+
+let drawRequested = false;
+function requestDraw() {
+  if (drawRequested) return;
+  drawRequested = true;
+  requestAnimationFrame(draw);
+}
+
+function draw(now) {
+  drawRequested = false;
+  if (!state) return;
+  heads.setTransform(1, 0, 0, 1, 0, 0);
+  heads.clearRect(0, 0, headsCanvas.width, headsCanvas.height);
+  heads.setTransform(scale, 0, 0, scale, 0, 0);
+  if (wipeStarted) drawEraser(now);
+
+  drawItems(now);
+  drawOpenWalls(now);
+  const over = state.phase === "roundOver" || state.phase === "matchOver";
+  for (const snake of snakes.values()) {
+    const player = state.players.find((p) => p.id === snake.id);
+    if (!player?.alive) continue;
+    heads.fillStyle = snake.color;
+    circle(snake.x, snake.y, snake.radius * 1.5);
+    heads.fill();
+    if (state.phase === "countdown") introduce(snake, player);
+    else if (over && state.target) {
+      heads.strokeStyle = snake.color;
+      heads.lineWidth = 4;
+      circle(snake.x, snake.y, 24);
+      heads.stroke();
+      write(player.name, snake.x, snake.y, 34, 52);
+    }
+  }
+  drawDust(now);
+  drawLabels(now);
+  if (state.phase === "countdown" && !state.paused) {
+    heads.fillStyle = CHALK;
+    write(String(state.count), arena.width / 2, arena.height / 2, 200);
+  }
+}
+
+/** Wipes last round's lines off in three strokes, like a duster would. */
+function drawEraser(now) {
+  const strokes = 3;
+  const height = arena.height / strokes;
+  const done = Math.max(0, (now - wipeStarted) / WIPE_MS) * strokes;
+  if (done >= strokes) {
+    redrawTrails();
+    return;
+  }
+  const row = Math.floor(done);
+  const reach = (done - row) * arena.width;
+  const leftwards = row % 2 === 1;
+  if (row) cleanBoard(0, 0, arena.width, row * height);
+  cleanBoard(leftwards ? arena.width - reach : 0, row * height, reach, height);
+  heads.fillStyle = DUST;
+  heads.beginPath();
+  // Browsers older than 2022 have no round corners here and ignore the radius.
+  (heads.roundRect ?? heads.rect).call(heads, (leftwards ? arena.width - reach : reach) - 36, row * height + 14, 72, height - 28, 16);
+  heads.fill();
+  requestDraw();
+}
+
+function drawItems(now) {
+  for (const [id, item] of items) {
+    const age = calm ? 1 : Math.min(1, Math.max(0, now - item.at) / POP_MS);
+    if (age < 1) requestDraw();
+    else if (item.taken) {
+      items.delete(id);
+      continue;
+    }
+    // Pops up a little too big at first, and swells and fades once taken.
+    const size = item.taken ? 1 + age * .6 : 1 + 2.2 * (age - 1) ** 3 + 1.2 * (age - 1) ** 2;
+    heads.save();
+    heads.globalAlpha = item.taken ? 1 - age : 1;
+    heads.translate(item.x, item.y);
+    heads.scale(size, size);
+    drawItem(heads, item, arena.itemRadius, ITEM_COLORS);
+    heads.restore();
+  }
+}
+
+/** While this player's snake can go through walls. Blinks before they close. */
+function drawOpenWalls(now) {
+  const left = wallsOpenUntil - now;
+  const playing = state.phase === "playing" && !state.paused;
+  if (!wallsOpenUntil || !snakes.has(myId) || (playing && left < 1200 && Math.floor(left / 150) % 2)) return;
+  heads.save();
+  heads.strokeStyle = snakes.get(myId).color;
+  heads.lineWidth = 10;
+  heads.setLineDash([28, 24]);
+  heads.strokeRect(3, 3, arena.width - 6, arena.height - 6);
+  heads.restore();
+}
+
+function drawDust(now) {
+  for (const speck of dust) {
+    const age = Math.max(0, now - speck.at) / DUST_MS;
+    if (age >= 1) continue;
+    const travelled = 1 - (1 - age) ** 3;
+    heads.globalAlpha = 1 - age;
+    heads.fillStyle = speck.color;
+    circle(speck.x + speck.vx * travelled, speck.y + speck.vy * travelled, speck.size);
+    heads.fill();
+    requestDraw();
+  }
+  heads.globalAlpha = 1;
+}
+
+function drawLabels(now) {
+  for (const label of labels) {
+    const age = Math.max(0, now - label.at) / LABEL_MS;
+    if (age >= 1) continue;
+    heads.globalAlpha = Math.min(1, (1 - age) * 3);
+    heads.fillStyle = label.color;
+    write(label.text, label.x, label.y, 34, label.above);
+    requestDraw();
+  }
+  heads.globalAlpha = 1;
+}
+
+/** Before the start: shows whose snake this is and where it is heading. */
+function introduce(snake, player) {
+  const mine = snake.id === myId;
+  const reach = mine ? 110 : 70;
+  const cos = Math.cos(snake.angle);
+  const sin = Math.sin(snake.angle);
+  const tipX = snake.x + cos * reach;
+  const tipY = snake.y + sin * reach;
+  heads.strokeStyle = snake.color;
+  heads.lineCap = heads.lineJoin = "round";
+  heads.lineWidth = mine ? 8 : 5;
+  heads.beginPath();
+  heads.moveTo(snake.x + cos * 24, snake.y + sin * 24);
+  heads.lineTo(tipX, tipY);
+  for (const side of [-2.5, 2.5]) {
+    heads.moveTo(tipX, tipY);
+    heads.lineTo(tipX + Math.cos(snake.angle + side) * 22, tipY + Math.sin(snake.angle + side) * 22);
+  }
+  heads.stroke();
+  // The name goes behind the snake, clear of the arrow.
+  write(mine ? "You" : player.name, snake.x, snake.y + (sin > 0 ? -44 : 44), mine ? 48 : 34);
+}
+
+function circle(x, y, radius) {
+  heads.beginPath();
+  heads.arc(x, y, radius, 0, 2 * Math.PI);
+}
+
+/** Centred on x, [above] units above y (or below it, near the top), inside the arena and readable on top of lines. */
+function write(text, x, y, size, above = 0) {
+  heads.font = `600 ${size}px Fredoka, system-ui, sans-serif`;
+  heads.textAlign = "center";
+  heads.textBaseline = "middle";
+  const half = heads.measureText(text).width / 2 + 16;
+  const inside = Math.min(Math.max(x, half), arena.width - half);
+  const middle = y - above < size ? y + above : y - above;
+  heads.strokeStyle = BOARD;
+  heads.lineWidth = size / 4;
+  heads.lineJoin = "round";
+  heads.strokeText(text, inside, middle);
+  heads.fillText(text, inside, middle);
+}

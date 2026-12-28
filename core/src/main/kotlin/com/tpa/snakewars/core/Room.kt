@@ -1,0 +1,510 @@
+package com.tpa.snakewars.core
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArrayBuilder
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonArray
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlin.math.roundToInt
+import kotlin.random.Random
+
+/** A player's link to the game. Neither call may block. */
+interface Connection {
+    fun send(text: String)
+    fun close()
+}
+
+/**
+ * One game and everyone in it: who sits where, the rounds of a match, and the score.
+ *
+ * Players talk to it in small JSON messages, and it answers the same way:
+ * - in: `join` (token, name, favourite color, host key), `turn` (d: -1, 0, 1), `color` (c), `ready` (on),
+ *   and from the host `settings` (speed, length, powerUps), `start`, `pause` (on), `stop` and `clearRecords`
+ * - out: `welcome`, `full`, `state` (whenever anything but positions changes), `round` (all snakes with
+ *   the trails they have so far, and all power-ups), `f` (new positions, once per tick), `item` (a new
+ *   power-up), `pick` (who got which), `crash` (who, how and into whom) and `results` (when a match has been won)
+ *
+ * Not thread safe: every call must come from the same thread.
+ */
+class Room(
+    private val hostKey: String,
+    private val records: Records = Records(),
+    private val random: Random = Random.Default,
+    private var powerUps: Boolean = true,
+    private val starts: (List<Int>) -> List<Start> = { randomStarts(it, Random.Default) },
+) {
+    /** [named] is false if the player didn't give a name and got one from us. */
+    private class Seat(val id: Int, var token: String, val name: String, val named: Boolean, val isHost: Boolean, var color: String) {
+        var connection: Connection? = null
+
+        /** For the next match, or between two rounds for the next one. The host can start without the others. */
+        var ready = false
+        var score = 0
+        var turn = 0
+        var stats = PlayerStats()
+
+        /** The score after each round of this match. */
+        val progress = mutableListOf<Int>()
+        val online get() = connection != null
+    }
+
+    private enum class Phase(val wireName: String) {
+        LOBBY("lobby"),
+        COUNTDOWN("countdown"),
+        PLAYING("playing"),
+        ROUND_OVER("roundOver"),
+        MATCH_OVER("matchOver"),
+    }
+
+    private val seats = mutableListOf<Seat>()
+    private var phase = Phase.LOBBY
+    private var speed = Speed.NORMAL
+    private var length = MatchLength.NORMAL
+    private var round: Round? = null
+    private var roundNumber = 0
+
+    /** Points needed to win, or 0 while the host practises alone. */
+    private var target = 0
+    private var winner = 0
+    private var results: String? = null
+    private var someoneCrashed = false
+    private var ticksLeft = 0
+    private var hostAway = false
+    private var pausedByHost = false
+    private val paused get() = hostAway || pausedByHost
+    private var waiting = false
+
+    /** Whether [tick] has anything to do. */
+    val isRunning get() = !paused && phase != Phase.LOBBY && phase != Phase.MATCH_OVER
+
+    fun receive(connection: Connection, text: String) {
+        val message = parse(text) ?: return
+        val seat = seats.find { it.connection === connection }
+        when (message.text("t")) {
+            "join" -> if (seat == null) join(connection, message)
+            "turn" -> if (seat != null) turn(seat, message.number("d") ?: return)
+            "color" -> if (seat != null) pickColor(seat, message.text("c") ?: return)
+            "ready" -> if (seat != null) setReady(seat, message.flag("on") ?: return)
+            else -> if (seat?.isHost == true) receiveFromHost(message)
+        }
+    }
+
+    private fun receiveFromHost(message: JsonObject) {
+        when (message.text("t")) {
+            "settings" -> choose(message.text("speed"), message.text("length"), message.flag("powerUps"))
+            "start" -> when {
+                paused -> Unit
+                phase == Phase.ROUND_OVER -> everyoneIsReady()
+                !isRunning -> startMatch()
+            }
+            "pause" -> pauseByHost(message.flag("on") ?: return)
+            "stop" -> backToLobby()
+            "clearRecords" -> records.clear()
+        }
+    }
+
+    fun disconnected(connection: Connection) {
+        val seat = seats.find { it.connection === connection } ?: return
+        seat.connection = null
+        seat.turn = 0
+        seat.ready = false
+        if (phase == Phase.LOBBY) seats -= seat
+        broadcastState()
+    }
+
+    /** Freezes the game while the host's phone is busy with something else. */
+    fun setPaused(paused: Boolean) {
+        if (hostAway == paused) return
+        hostAway = paused
+        afterPauseChanged()
+    }
+
+    private fun pauseByHost(paused: Boolean) {
+        if (pausedByHost == paused || phase == Phase.LOBBY || phase == Phase.MATCH_OVER) return
+        pausedByHost = paused
+        afterPauseChanged()
+    }
+
+    private fun afterPauseChanged() {
+        // Nobody should have to be ready the moment someone else resumes.
+        if (!paused && (phase == Phase.PLAYING || phase == Phase.COUNTDOWN)) {
+            phase = Phase.COUNTDOWN
+            ticksLeft = Rules.COUNTDOWN_TICKS
+        }
+        broadcastState()
+    }
+
+    fun tick() {
+        if (!isRunning) return
+        ticksLeft--
+        when (phase) {
+            Phase.COUNTDOWN -> {
+                if (ticksLeft == 0) phase = Phase.PLAYING
+                if (ticksLeft % Rules.TICKS_PER_SECOND == 0) broadcastState()
+            }
+            Phase.PLAYING -> play()
+            Phase.ROUND_OVER -> if (ticksLeft <= 0) nextRoundOnceEveryoneIsReady()
+            Phase.LOBBY, Phase.MATCH_OVER -> Unit
+        }
+    }
+
+    private fun join(connection: Connection, message: JsonObject) {
+        val token = message.text("token")?.take(64)?.ifBlank { null } ?: return
+        val name = message.text("name").orEmpty().filterNot { it.isISOControl() }.trim().take(MAX_NAME_LENGTH).trim()
+        val isHost = message.text("host") == hostKey
+
+        // Someone who scans the code again gets a new token, so their name is enough to reclaim a seat they left.
+        val seat = seats.find { it.token == token && it.isHost == isHost }
+            ?: seats.find { !it.online && it.name == name && it.isHost == isHost }
+            ?: takeFreeSeat(token, name, isHost, message.text("color"))
+        if (seat == null) {
+            connection.send(buildJsonObject { put("t", "full") }.toString())
+            connection.close()
+            return
+        }
+        val previous = seat.connection
+        seat.token = token
+        seat.connection = connection
+        previous?.close()
+
+        connection.send(
+            buildJsonObject {
+                put("t", "welcome")
+                put("id", seat.id)
+                put("host", seat.isHost)
+                put("width", Rules.ARENA_WIDTH.toInt())
+                put("height", Rules.ARENA_HEIGHT.toInt())
+                put("radius", Rules.RADIUS)
+                put("itemRadius", Rules.ITEM_RADIUS)
+                putJsonArray("colors") { Palette.DEFAULTS.forEach { add(it) } }
+                put("colorDistance", Palette.MIN_DISTANCE)
+            }.toString(),
+        )
+        if (phase != Phase.LOBBY) round?.let { connection.send(describe(it, isNew = false)) }
+        if (phase == Phase.MATCH_OVER) results?.let(connection::send)
+        broadcastState()
+    }
+
+    private fun takeFreeSeat(token: String, name: String, isHost: Boolean, favourite: String?): Seat? {
+        val keptForHost = if (isHost || seats.any { it.isHost }) 0 else 1
+        if (seats.size + keptForHost >= Rules.MAX_PLAYERS) {
+            seats -= seats.find { !it.online && !it.isHost } ?: return null
+        }
+        val id = (1..Rules.MAX_PLAYERS).first { id -> seats.none { it.id == id } }
+        val color = favourite?.takeIf { isFree(it) } ?: Palette.DEFAULTS.first { isFree(it) }
+        return Seat(id, token, unusedName(name.ifEmpty { "Player $id" }), name.isNotEmpty(), isHost, color).also { seat ->
+            repeat(seats.maxOfOrNull { it.progress.size } ?: 0) { seat.progress += 0 }
+            seats += seat
+            seats.sortBy(Seat::id)
+        }
+    }
+
+    private fun unusedName(name: String) =
+        (sequenceOf(name) + generateSequence(2) { it + 1 }.map { "$name $it" }).first { it !in seats.map(Seat::name) }
+
+    private fun isFree(color: String, seat: Seat? = null) =
+        Palette.isColor(color) && seats.none { it !== seat && Palette.distance(it.color, color) < Palette.MIN_DISTANCE }
+
+    private fun pickColor(seat: Seat, color: String) {
+        if (phase != Phase.LOBBY || !isFree(color, seat)) return
+        seat.color = color
+        broadcastState()
+    }
+
+    private fun setReady(seat: Seat, ready: Boolean) {
+        if (phase == Phase.COUNTDOWN || phase == Phase.PLAYING) return
+        seat.ready = ready
+        broadcastState()
+    }
+
+    private fun everyoneIsReady() {
+        for (seat in seats) seat.ready = seat.online
+        broadcastState()
+    }
+
+    private fun choose(speed: String?, length: String?, powerUps: Boolean?) {
+        if (phase != Phase.LOBBY) return
+        this.speed = Speed.entries.find { it.wireName == speed } ?: return
+        this.length = MatchLength.entries.find { it.wireName == length } ?: return
+        this.powerUps = powerUps ?: this.powerUps
+        broadcastState()
+    }
+
+    private fun turn(seat: Seat, direction: Int) {
+        seat.turn = direction
+        round?.steer(seat.id, direction)
+    }
+
+    private fun startMatch() {
+        seats.removeAll { !it.online }
+        for (seat in seats) {
+            seat.score = 0
+            seat.stats = PlayerStats()
+            seat.progress.clear()
+        }
+        roundNumber = 0
+        winner = 0
+        results = null
+        target = pointsToWin()
+        startRound()
+    }
+
+    private fun pointsToWin() = length.pointsPerOpponent * (seats.count { it.online } - 1)
+
+    private fun startRound() {
+        for (seat in seats) seat.ready = false
+        val players = seats.filter { it.online }
+        val round = Round(starts(players.map { it.id }), speed, powerUps, random)
+        for (seat in players) round.steer(seat.id, seat.turn)
+        this.round = round
+        roundNumber++
+        waiting = false
+        someoneCrashed = false
+        phase = Phase.COUNTDOWN
+        ticksLeft = Rules.COUNTDOWN_TICKS
+        broadcast(describe(round, isNew = true))
+        broadcastState()
+    }
+
+    private fun play() {
+        val round = round ?: return
+        val moving = round.snakes.filter { it.alive }
+        // Decided only now, so whoever drops out during a pause or countdown has until it ends to come back.
+        for (snake in moving) if (seats.none { it.id == snake.id && it.online }) round.kill(snake.id)
+        val itemsBefore = round.items
+        val effectsBefore = round.snakes.sumOf { it.effects.size }
+        val crashes = round.step()
+        broadcast(frame(moving))
+        for (pick in round.picks) broadcast(describe(pick))
+        for (item in round.items - itemsBefore.toSet()) broadcast(announce(item))
+        if (crashes.isNotEmpty()) score(crashes, round)
+        // Something wore off, unless it was replaced by what was picked up.
+        val effectsChanged = round.picks.isNotEmpty() || round.snakes.sumOf { it.effects.size } != effectsBefore
+        if (crashes.isNotEmpty() || effectsChanged) broadcastState()
+        if (phase == Phase.MATCH_OVER) {
+            records.add(seats.filter { it.named }.map { MatchResult(it.name, it.id == winner, it.stats) })
+        }
+    }
+
+    private fun score(crashes: List<Crash>, round: Round) {
+        broadcast(describe(crashes))
+        for (crash in crashes) {
+            seat(crash.id)?.stats?.add(crash, first = !someoneCrashed)
+            if (crash.cause == CrashCause.LINE) seat(crash.by)?.let { it.stats.trapped++ }
+        }
+        someoneCrashed = true
+        if (target > 0) {
+            for (snake in round.snakes) if (snake.alive) seat(snake.id)?.let { it.score += crashes.size }
+        }
+        if (round.isOver) finishRound(round)
+    }
+
+    private fun seat(id: Int) = seats.find { it.id == id }
+
+    private fun finishRound(round: Round) {
+        for (snake in round.snakes) {
+            val stats = seat(snake.id)?.stats ?: continue
+            stats.gaps += snake.gaps
+            stats.addLine(snake.travelled)
+            if (snake.alive) stats.roundsWon++
+        }
+        for (seat in seats) seat.progress += seat.score
+
+        val best = seats.maxOf { it.score }
+        val leader = seats.singleOrNull { it.score == best }
+        if (target > 0 && best >= target && leader != null) {
+            winner = leader.id
+            phase = Phase.MATCH_OVER
+            results = describeResults().also(::broadcast)
+        } else {
+            phase = Phase.ROUND_OVER
+            ticksLeft = Rules.ROUND_OVER_TICKS
+        }
+    }
+
+    private fun nextRoundOnceEveryoneIsReady() {
+        val online = seats.filter { it.online }
+        val tooFew = online.size < if (target > 0) 2 else 1
+        if (tooFew != waiting) {
+            waiting = tooFew
+            broadcastState()
+        }
+        when {
+            tooFew -> if (ticksLeft <= -Rules.RECONNECT_TICKS) backToLobby()
+            !online.all { it.ready } -> ticksLeft = 0 // Whoever drops out later still has all the time to come back.
+            target == 0 && online.size > 1 -> startMatch()
+            else -> startRound()
+        }
+    }
+
+    private fun backToLobby() {
+        // Whoever was ready for another match still is, but not whoever was ready for another round.
+        if (phase != Phase.MATCH_OVER) for (seat in seats) seat.ready = false
+        phase = Phase.LOBBY
+        round = null
+        waiting = false
+        pausedByHost = false
+        seats.removeAll { !it.online }
+        broadcastState()
+    }
+
+    private fun broadcast(text: String) {
+        for (seat in seats) seat.connection?.send(text)
+    }
+
+    private fun broadcastState() = broadcast(
+        buildJsonObject {
+            put("t", "state")
+            put("phase", phase.wireName)
+            put("paused", paused)
+            put("waiting", waiting)
+            put("count", if (phase == Phase.COUNTDOWN) (ticksLeft + Rules.TICKS_PER_SECOND - 1) / Rules.TICKS_PER_SECOND else 0)
+            put("round", roundNumber)
+            put("target", if (phase == Phase.LOBBY) maxOf(0, pointsToWin()) else target)
+            put("speed", speed.wireName)
+            put("length", length.wireName)
+            put("powerUps", powerUps)
+            put("winner", if (phase == Phase.MATCH_OVER) winner else 0)
+            putJsonArray("players") {
+                for (seat in seats) addJsonObject {
+                    val snake = round?.snakes?.find { it.id == seat.id && it.alive }
+                    put("id", seat.id)
+                    put("name", seat.name)
+                    put("color", seat.color)
+                    put("score", seat.score)
+                    put("host", seat.isHost)
+                    put("online", seat.online)
+                    put("ready", seat.ready)
+                    put("alive", snake != null)
+                    putJsonArray("effects") { if (round?.isOver == false) snake?.let { addEffects(it) } }
+                }
+            }
+        }.toString(),
+    )
+
+    /** As [kind, ticks left]. */
+    private fun JsonArrayBuilder.addEffects(snake: Snake) {
+        for ((kind, ticks) in snake.effects) addJsonArray {
+            add(kind.wireName)
+            add(ticks)
+        }
+    }
+
+    /** Snakes as [id, x, y, angle, [x, y, width, x, y, width, ...], color], see [width]. */
+    private fun describe(round: Round, isNew: Boolean) = buildJsonObject {
+        put("t", "round")
+        put("n", roundNumber)
+        put("new", isNew)
+        putJsonArray("snakes") {
+            for (snake in round.snakes) add(
+                buildJsonArray {
+                    add(snake.id)
+                    add(tenths(snake.x))
+                    add(tenths(snake.y))
+                    add(snake.angle)
+                    add(
+                        buildJsonArray {
+                            for (point in snake.path) {
+                                add(tenths(point.x))
+                                add(tenths(point.y))
+                                add(width(point.pen, point.radius))
+                            }
+                        },
+                    )
+                    add(seat(snake.id)?.color ?: Palette.DEFAULTS.first())
+                },
+            )
+        }
+        putJsonArray("items") { round.items.forEach { add(describe(it)) } }
+    }.toString()
+
+    /** As [id, kind, whether it is for the others, x, y]. */
+    private fun describe(item: Item) = buildJsonArray {
+        add(item.id)
+        add(item.kind.wireName)
+        add(item.kind.forOthers)
+        add(tenths(item.x))
+        add(tenths(item.y))
+    }
+
+    private fun announce(item: Item) = buildJsonObject {
+        put("t", "item")
+        put("i", describe(item))
+    }.toString()
+
+    private fun describe(pick: Pick) = buildJsonObject {
+        put("t", "pick")
+        put("by", pick.by)
+        put("item", pick.item.id)
+    }.toString()
+
+    /** Crashes as [id, cause, id of the other snake or 0]. */
+    private fun describe(crashes: List<Crash>) = buildJsonObject {
+        put("t", "crash")
+        putJsonArray("s") {
+            for (crash in crashes) addJsonArray {
+                add(crash.id)
+                add(crash.cause.wireName)
+                add(crash.by)
+            }
+        }
+    }.toString()
+
+    /** Names and colours too, because a seat can go to someone else while the results are still on screen. */
+    private fun describeResults(): String {
+        val titles = awardTitles(seats.associate { it.id to it.stats })
+        return buildJsonObject {
+            put("t", "results")
+            putJsonArray("players") {
+                for (seat in seats) addJsonObject {
+                    put("id", seat.id)
+                    put("name", seat.name)
+                    put("color", seat.color)
+                    put("score", seat.score)
+                    put("title", titles.getValue(seat.id).wireName)
+                    put("roundsWon", seat.stats.roundsWon)
+                    put("trapped", seat.stats.trapped)
+                    put("gaps", seat.stats.gaps)
+                    put("walls", seat.stats.walls)
+                    put("ownLine", seat.stats.ownLine)
+                    put("otherLines", seat.stats.otherLines)
+                    put("firstOut", seat.stats.firstOut)
+                    put("drawn", seat.stats.drawn.roundToInt())
+                    putJsonArray("progress") { seat.progress.forEach { add(it) } }
+                }
+            }
+        }.toString()
+    }
+
+    /** Sent 60 times a second, so it is built by hand: [id, x, y, width] for every snake that moved. */
+    private fun frame(snakes: List<Snake>) = snakes.joinToString(",", """{"t":"f","s":[""", "]}") {
+        "[${it.id},${tenths(it.x)},${tenths(it.y)},${width(it.pen, it.radius)}]"
+    }
+
+    /** Half the width of a line, or 0 in a gap. */
+    private fun width(pen: Boolean, radius: Float) = if (pen) tenths(radius) else 0f
+
+    private fun tenths(value: Float) = (value * 10).roundToInt() / 10f
+
+    private companion object {
+        const val MAX_NAME_LENGTH = 12
+    }
+}
+
+private fun parse(text: String): JsonObject? = try {
+    Json.parseToJsonElement(text) as? JsonObject
+} catch (_: IllegalArgumentException) {
+    null
+}
+
+private fun JsonObject.text(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+private fun JsonObject.number(key: String): Int? = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+private fun JsonObject.flag(key: String): Boolean? = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull

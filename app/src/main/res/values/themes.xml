@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="surround">#0A2A25</color>
+
+    <style name="Theme.SnakeWars" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/surround</item>
+    </style>
+</resources>

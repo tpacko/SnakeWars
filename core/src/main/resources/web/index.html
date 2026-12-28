@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SnakeWars</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0a2a25">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="preload" href="/fredoka-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-screen="join">
+
+<main id="join" class="screen">
+  <svg class="wordmark" viewBox="0 0 438 82" role="img" aria-label="SnakeWars">
+    <g stroke="var(--snake-1)">
+      <path pathLength="1" d="M42 20C36 9 10 8 10 25C10 42 44 36 44 54C44 73 14 74 8 60"/>
+      <path pathLength="1" d="M58 70V32M58 46C62 28 88 26 88 46V70"/>
+      <path pathLength="1" d="M134 33V70M134 52C134 25 102 25 102 51C102 77 134 77 134 52"/>
+      <path pathLength="1" d="M150 10V70M176 32L151 54M160 47L178 70"/>
+      <path pathLength="1" d="M190 51H222C222 24 189 24 189 51C189 75 214 76 221 62"/>
+    </g>
+    <g stroke="var(--snake-2)">
+      <path pathLength="1" d="M238 12L252 70L268 26L284 70L298 12"/>
+      <path pathLength="1" d="M344 33V70M344 52C344 25 312 25 312 51C312 77 344 77 344 52"/>
+      <path pathLength="1" d="M360 70V32M360 50C362 35 372 30 382 33"/>
+      <path pathLength="1" d="M427 38C420 28 400 29 400 41C400 54 429 48 429 60C429 73 404 74 398 64"/>
+    </g>
+  </svg>
+  <form id="join-form">
+    <label for="name">Your name</label>
+    <div class="row">
+      <input id="name" maxlength="12" autocomplete="off" autocapitalize="words" spellcheck="false" enterkeyhint="go">
+      <button class="primary">Join</button>
+    </div>
+    <p id="join-note" role="status"></p>
+  </form>
+  <div class="howto">
+    <p data-steering></p>
+    <p>Hit a wall or a line and you're out. The gaps are safe to slip through.</p>
+    <p id="howto-fullscreen" hidden>To hide the browser bars, tap Share, then Add to Home Screen, and open SnakeWars from there.</p>
+  </div>
+</main>
+
+<main id="lobby" class="screen">
+  <section>
+    <h1>Who's playing</h1>
+    <ol id="lobby-players"></ol>
+    <div class="links">
+      <button data-open="help">How to play</button>
+      <button data-open="records">Records</button>
+      <button data-sound></button>
+    </div>
+  </section>
+  <section class="invite">
+    <img id="qr" alt="QR code with the address of this game" hidden>
+    <p id="address"></p>
+    <div id="settings" hidden>
+      <fieldset class="choice">
+        <legend>Speed</legend>
+        <label><input type="radio" name="speed" value="slow"><span>Slow</span></label>
+        <label><input type="radio" name="speed" value="normal"><span>Normal</span></label>
+        <label><input type="radio" name="speed" value="fast"><span>Fast</span></label>
+      </fieldset>
+      <fieldset class="choice">
+        <legend>Match</legend>
+        <label><input type="radio" name="length" value="short"><span>Short</span></label>
+        <label><input type="radio" name="length" value="normal"><span>Normal</span></label>
+        <label><input type="radio" name="length" value="long"><span>Long</span></label>
+      </fieldset>
+      <div class="go">
+        <button id="start" class="primary"></button>
+        <label class="tick"><input id="power-ups" type="checkbox"><span>Power-ups</span></label>
+      </div>
+    </div>
+    <label class="tick ready" hidden><input type="checkbox"><span>I'm ready</span></label>
+    <p id="lobby-note" role="status"></p>
+  </section>
+</main>
+
+<main id="game" class="screen">
+  <canvas id="trails"></canvas>
+  <canvas id="heads"></canvas>
+  <ol id="scores"></ol>
+  <div id="tools">
+    <button id="pause" class="icon" aria-label="Pause" hidden><svg viewBox="0 0 24 24"><path d="M8 5V19M16 5V19"/></svg></button>
+    <button data-sound class="icon"></button>
+  </div>
+  <p id="caption" role="status"></p>
+  <div id="hints" hidden>
+    <p data-side="-1"><svg viewBox="0 0 48 32"><path d="M44 26C40 10 22 6 8 14M20 4L7 14L20 24"/></svg><span></span></p>
+    <p data-side="1"><span></span><svg viewBox="0 0 48 32"><path d="M4 26C8 10 26 6 40 14M28 4L41 14L28 24"/></svg></p>
+  </div>
+  <section id="standings" class="panel" hidden>
+    <h2></h2>
+    <ol></ol>
+  </section>
+  <div id="between" hidden>
+    <p id="ready-note" role="status"></p>
+    <button id="go-on" class="primary">Don't wait</button>
+  </div>
+  <section id="paused" class="panel" hidden>
+    <h2>Paused</h2>
+    <button id="resume" class="primary">Resume</button>
+    <button data-stop>End match</button>
+  </section>
+</main>
+
+<main id="results" class="screen">
+  <h1 id="results-title"></h1>
+  <ol id="ranking"></ol>
+  <section class="details">
+    <div class="choice" id="views">
+      <label><input type="radio" name="view" value="chart" checked><span>Score by round</span></label>
+      <label><input type="radio" name="view" value="numbers"><span>All numbers</span></label>
+    </div>
+    <div id="chart"></div>
+    <div id="numbers" hidden></div>
+  </section>
+  <div class="links">
+    <button id="again" class="primary" hidden>Play again</button>
+    <label class="tick ready" hidden><input type="checkbox"><span>I'm ready</span></label>
+    <button data-stop hidden>Back to lobby</button>
+    <button data-open="records">Records</button>
+    <p id="results-note" role="status"></p>
+  </div>
+</main>
+
+<dialog id="help" aria-labelledby="help-title">
+  <h2 id="help-title">How to play</h2>
+  <ol class="cards">
+    <li>
+      <svg viewBox="0 0 160 90"><path stroke="var(--snake-1)" d="M14 76H66C92 76 104 62 104 34"/><circle fill="var(--snake-1)" cx="104" cy="34" r="7"/><path class="note" d="M118 72C136 66 142 50 136 34M126 42L136 32L145 43"/></svg>
+      <p data-steering></p>
+    </li>
+    <li>
+      <svg viewBox="0 0 160 90"><path stroke="var(--snake-3)" d="M88 8V82"/><path stroke="var(--snake-2)" d="M10 58C30 34 48 34 76 46"/><path class="note" d="M98 32L112 22M102 46H120M98 60L112 70"/></svg>
+      <p>Hit a wall or any line, even your own, and you're out.</p>
+    </li>
+    <li>
+      <svg viewBox="0 0 160 90"><path stroke="var(--snake-3)" d="M80 6V26M80 66V84"/><path stroke="var(--snake-1)" d="M12 46H132"/><circle fill="var(--snake-1)" cx="132" cy="46" r="7"/></svg>
+      <p>Lines have gaps now and then. Slip through them.</p>
+    </li>
+    <li>
+      <svg viewBox="0 0 160 90"><path stroke="var(--snake-2)" d="M12 22H54"/><path class="note" d="M62 14L76 30M76 14L62 30"/><path stroke="var(--snake-1)" d="M12 48H104"/><path stroke="var(--snake-3)" d="M12 74H104"/><text x="122" y="54">+1</text><text x="122" y="80">+1</text></svg>
+      <p>Each time someone crashes, everyone still going gets a point.</p>
+    </li>
+  </ol>
+  <div class="kinds">
+    <p>Round power-ups change your own snake:</p>
+    <ol class="own" data-kinds="thin fast slow walls"></ol>
+    <p>Square ones change everybody else's:</p>
+    <ol class="others" data-kinds="thick fast slow reversed"></ol>
+  </div>
+  <form method="dialog"><button class="primary">Got it</button></form>
+</dialog>
+
+<dialog id="color" aria-labelledby="color-title">
+  <div id="wheel" tabindex="0" role="slider" aria-label="Colour circle" aria-valuemin="0" aria-valuemax="100">
+    <canvas width="320" height="320"></canvas>
+    <div></div>
+  </div>
+  <div>
+    <h2 id="color-title">Your colour</h2>
+    <div id="color-mine"></div>
+    <p id="color-note" role="status"></p>
+    <form method="dialog"><button class="primary">Done</button></form>
+  </div>
+</dialog>
+
+<dialog id="records" aria-labelledby="records-title">
+  <h2 id="records-title">Records</h2>
+  <div id="records-table"></div>
+  <form method="dialog">
+    <button class="primary">Close</button>
+    <button type="button" id="clear-records" hidden>Clear all</button>
+  </form>
+</dialog>
+
+<div id="rotate">Turn your phone sideways to play</div>
+<div id="offline" role="alert" hidden>Connection lost. Trying to get back in…</div>
+
+<script type="module" src="/game.js"></script>
+</body>
+</html>
