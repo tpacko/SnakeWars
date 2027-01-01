@@ -1,6 +1,6 @@
 # SnakeWars
 
-A chalkboard take on *Achtung, die Kurve!* for up to five players in the same room. One Android phone hosts the game and everyone else joins in a browser. It needs a shared Wi-Fi, but no internet and no account.
+A chalkboard take on *Achtung, die Kurve!* for up to five players in the same room. One Android phone or TV hosts the game and everyone else joins in a browser. It needs a shared Wi-Fi, but no internet and no account.
 
 ![Five snakes in the middle of a round, with power-ups on the board](docs/images/game.webp)
 
@@ -24,6 +24,10 @@ Everyone can pick any colour that isn't too close to someone else's.
 
 ![The colour circle, with the colours of the others dimmed](docs/images/colours.webp)
 
+### On a TV
+
+Install the same app on an Android TV and open it. It hosts a game right away and shows a QR code, so all five players can use their phones. The TV doesn't play: it shows the whole board, the replays and the scores, and plays the sounds. Whoever joins first is the host and starts the match from their phone.
+
 ## Power-ups
 
 Steer into one to pick it up. Round ones change your own snake, square ones everybody else's, and diamonds can hit anyone. Most effects last a few seconds. The host can switch each of them on or off in the lobby.
@@ -42,6 +46,7 @@ You need the Android SDK, which comes with [Android Studio](https://developer.an
 
 ```sh
 ./gradlew :app:installDebug   # install the app on a connected phone
+./gradlew :app:installPlay    # the same for a TV, where the debug build is slow
 ./gradlew :core:runServer     # host on a PC instead, without the app
 ./gradlew test                # run the unit tests
 ```

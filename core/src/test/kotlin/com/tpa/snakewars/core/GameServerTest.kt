@@ -129,6 +129,21 @@ class GameServerTest {
     }
 
     @Test
+    fun aTvHostsWithoutAKeyAndShowsTheGame() = runBlocking {
+        val port = GameServer(hostKey = null, preferredPort = 0).also { servers += it }.start()
+        val tv = http.webSocketSession("ws://127.0.0.1:$port/ws")
+        tv.send(Frame.Text("""{"t":"watch"}"""))
+        tv.nextOfType("welcome")
+        val first = http.webSocketSession("ws://127.0.0.1:$port/ws")
+        first.send(Frame.Text("""{"t":"join","token":"a","name":"Ann"}"""))
+        assertTrue(first.nextOfType("welcome").contains(""""host":true"""))
+        first.send(Frame.Text("""{"t":"start"}"""))
+        tv.nextOfType("round")
+        tv.nextOfType("f")
+        Unit
+    }
+
+    @Test
     fun someoneJoiningMidRoundReceivesTheTrailsSoFar() = runBlocking {
         val port = server().start()
         val players = List(4) { http.webSocketSession("ws://127.0.0.1:$port/ws") }

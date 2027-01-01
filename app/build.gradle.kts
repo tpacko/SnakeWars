@@ -21,6 +21,11 @@ android {
     }
 
     buildTypes {
+        // For TVs, which are slow enough as it is: Android runs debuggable apps much slower.
+        create("play") {
+            initWith(getByName("debug"))
+            isDebuggable = false
+        }
         release {
             optimization {
                 enable = true

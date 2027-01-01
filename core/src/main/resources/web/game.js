@@ -1,5 +1,6 @@
 // The page every player sees, both in a browser and inside the Android app. It only draws what the
 // host sends and reports which way this player is turning; the host decides everything else.
+// A TV opens it as /?tv: it shows the game to the whole room, but nobody plays on it.
 
 import * as board from "./board.js";
 import { snakes } from "./board.js";
@@ -14,6 +15,7 @@ const all = (selector) => document.querySelectorAll(selector);
 const params = new URLSearchParams(location.search);
 const hostKey = params.get("host");
 const inApp = params.has("app"); // The app is already fullscreen and landscape.
+const onTv = params.has("tv");
 const touch = matchMedia("(pointer: coarse)").matches;
 const COLOR_NAMES = ["Yellow", "Red", "Blue", "White", "Pink", "Green", "Purple", "Orange"];
 const HUD_HEIGHT = 48;
@@ -44,6 +46,7 @@ function connect() {
   const ws = new WebSocket("ws://" + location.host + "/ws");
   socket = ws;
   ws.onopen = () => {
+    if (onTv) return ws.send(JSON.stringify({ t: "watch" }));
     ws.send(JSON.stringify({ t: "join", token, name: $("name").value, color: localStorage.color, ...(hostKey && { host: hostKey }) }));
     lastTurn = 0;
     sendTurn();
@@ -63,7 +66,7 @@ function connect() {
 }
 
 function send(message) {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  if (!onTv && socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 }
 
 function reconnectNow() {
@@ -123,6 +126,10 @@ for (const text of all("[data-steering]")) {
   text.textContent = touch ? "Hold the left or right side of the screen to turn." : "Hold the left or right arrow key to turn.";
 }
 if (touch) document.body.dataset.touch = "";
+if (onTv) {
+  document.body.dataset.tv = "";
+  $("lobby").prepend(document.querySelector(".wordmark"));
+}
 
 function join() {
   joined = true;
@@ -164,6 +171,7 @@ let scoresBefore = new Map();
 function update(next) {
   const before = state;
   state = next;
+  isHost = !!player(myId)?.host; // On a TV, someone else takes over when the host leaves.
   board.update(state, myId);
   updateWheel(state.players, myId);
   if (picked && player(myId)) localStorage.color = player(myId).color;
@@ -171,7 +179,7 @@ function update(next) {
   drawReady();
   drawScores(before);
   drawCaption();
-  $("paused").hidden = !(state.paused && isHost);
+  $("paused").hidden = !(state.paused && isHost && !state.tvAway);
   $("hints").hidden = !(state.phase === "countdown" && state.round === 1 && !state.paused && state.players.some((p) => p.id === myId && p.alive));
 
   const started = state.phase === "countdown" && before?.phase !== "countdown" && before?.phase !== "playing";
@@ -218,7 +226,7 @@ let crashes = {}; // What was just heard: { mine, last }, as in replay.show().
 let shown = Promise.resolve(); // One replay at a time.
 let scene = 0; // Goes up when a round is history, so that nothing from it shows up late.
 let ending = false; // From the crash that ended the round until this player has seen it again.
-$("replay-note").querySelector("span").textContent = touch ? "Tap to skip" : "Space to skip";
+$("replay-note").querySelector("span").textContent = onTv ? "" : touch ? "Tap to skip" : "Space to skip";
 
 function watch(crash) {
   const now = scene;
@@ -251,7 +259,7 @@ function forgetReplays() {
 function askWhoIsReady() {
   if (state.target) showStandings(state, scoresBefore);
   const others = state.players.filter((p) => p.online && !p.ready && p.id !== myId).map((p) => p.name);
-  const ready = player(myId)?.ready;
+  const ready = onTv || player(myId)?.ready;
   const ask = (touch ? "Tap the screen" : "Click or press Space") + (state.target ? " when you're ready" : " to go again");
   $("ready-note").textContent = !ready ? ask : others.length ? "Waiting for " + others.join(", ").replace(/, ([^,]*)$/, " and $1") : "";
   $("go-on").hidden = !(isHost && ready && others.length);
@@ -259,7 +267,7 @@ function askWhoIsReady() {
 }
 
 function readyForNextRound() {
-  if (state?.phase !== "roundOver" || state.paused || ending || player(myId)?.ready) return;
+  if (state?.phase !== "roundOver" || state.paused || ending || onTv || player(myId)?.ready) return;
   play("tap");
   send({ t: "ready", on: true });
 }
@@ -269,8 +277,8 @@ function makeSounds(before, justEnded) {
   if (state.phase === "countdown" && (before?.phase !== "countdown" || before.count !== state.count || before.paused)) play("count");
   if (state.phase === "playing" && before?.phase === "countdown") play("go");
   if (!justEnded || !state.target) return;
-  if (state.phase === "matchOver" && state.winner === myId) play("match");
-  else if (player(myId)?.alive) play("round");
+  if (state.phase === "matchOver" && (onTv || state.winner === myId)) play("match");
+  else if (onTv || player(myId)?.alive) play("round");
 }
 
 function finish() {
@@ -280,7 +288,7 @@ function finish() {
   }
   $("again").hidden = !isHost;
   $("results").querySelector("[data-stop]").hidden = !isHost;
-  $("results-note").textContent = isHost ? readiness() : "Waiting for " + hostName() + " to start again";
+  $("results-note").textContent = state.tvAway ? TV_AWAY : isHost ? readiness() : "Waiting for " + hostName() + " to start again";
 }
 
 /** Seen by one of the players, or by nobody in particular. */
@@ -311,7 +319,8 @@ function showCrashes(list) {
     if (cause === "head" && out.has(by) && pairs++ % 2) text = ""; // Both are in the list, but it was one crash.
     board.crash(id, text);
   }
-  if (out.has(myId)) {
+  if (onTv) play("crash");
+  else if (out.has(myId)) {
     play("crash");
     navigator.vibrate?.(80);
   } else if (player(myId)?.alive && state.target) {
@@ -323,6 +332,7 @@ function showCrashes(list) {
 /** A mystery is shown as what it turned out to be, which may be meant for others and still hit whoever opened it. */
 function showPick({ by, item, kind, target }) {
   board.takeItem(item);
+  if (onTv) play("pick");
   if (!player(myId)?.alive) return;
   const name = nameOfKind(kind);
   const mine = by === myId;
@@ -336,11 +346,12 @@ function showPick({ by, item, kind, target }) {
 function showErasure({ by, x, y, r }) {
   board.erase(x, y, r);
   if (board.isWholeBoard(r)) play("wipe");
-  else if (by === myId) play("blast");
+  else if (onTv || by === myId) play("blast");
 }
 
 // ---------------------------------------------------------------- lobby
 
+const TV_AWAY = "Open SnakeWars on the TV again to go on.";
 let lobbyShown = "";
 let lobbyIds = new Set();
 
@@ -354,7 +365,7 @@ function drawLobby() {
   $("start").textContent = online > 1 ? "Start match" : "Practise alone";
   const goal = state.target ? "First to " + state.target + " points wins. " : "";
   const pace = { slow: "Slow game. ", normal: "", fast: "Fast game. " }[state.speed];
-  $("lobby-note").textContent = isHost ? goal + readiness() : pace + goal + "Waiting for " + hostName() + " to start.";
+  $("lobby-note").textContent = state.tvAway ? TV_AWAY : isHost ? goal + readiness() : online ? pace + goal + "Waiting for " + hostName() + " to start." : "";
 
   // Only redrawn when it has changed, so that a colour can be picked with the keyboard.
   const now = JSON.stringify(state.players.map((p) => [p.id, p.name, p.color, p.ready]));
@@ -371,7 +382,7 @@ function drawLobby() {
   });
   if (rows.length < 5) {
     const row = element("li", "empty");
-    row.append(snakeMark(0), element("span", "name", rows.length === 1 ? "Waiting for others to join" : "Room for " + (5 - rows.length) + " more"));
+    row.append(snakeMark(0), element("span", "name", ["Waiting for players", "Waiting for others to join"][rows.length] ?? "Room for " + (5 - rows.length) + " more"));
     rows.push(row);
   }
   const focused = document.activeElement?.dataset.color;
@@ -421,7 +432,7 @@ function readiness() {
 
 function drawReady() {
   for (const label of all(".ready")) {
-    label.hidden = isHost;
+    label.hidden = isHost || onTv;
     label.querySelector("input").checked = player(myId)?.ready;
   }
 }
@@ -525,10 +536,11 @@ function layout() {
   const ratio = board.ratio();
   const beside = innerWidth / innerHeight > ratio * 1.1; // Room for scores next to the arena?
   const top = beside ? 0 : HUD_HEIGHT;
-  const width = Math.floor(Math.min(innerWidth, (innerHeight - top) * ratio));
+  const bottom = innerHeight - (onTv ? 8 : 0); // Some TVs cut off the very edge.
+  const width = Math.floor(Math.min(innerWidth, (bottom - top) * ratio));
   const height = Math.floor(width / ratio);
   const left = Math.floor((innerWidth - width) / 2);
-  const y = top + Math.floor((innerHeight - top - height) / 2);
+  const y = top + Math.floor((bottom - top - height) / 2);
   replay.stop(true); // Its picture would have the wrong size.
   board.place(left, y, width);
   $("game").className = "screen " + (beside ? "beside" : "above");
@@ -568,7 +580,7 @@ function effectsOf({ effects }) {
 
 function drawCaption() {
   let text = "";
-  if (state.paused) text = isHost ? "" : "Paused by " + hostName();
+  if (state.paused) text = state.tvAway ? "The TV shows something else" : isHost ? "" : "Paused by " + hostName();
   else if (state.waiting) text = "Waiting for others to come back";
   else if (state.phase === "matchOver") text = (state.winner === myId ? "You win" : nameOf(state.winner) + " wins") + " the match";
   else if (state.phase === "roundOver" && !state.target) text = practiceResult();
@@ -577,6 +589,7 @@ function drawCaption() {
 }
 
 function practiceResult() {
+  if (onTv) return state.players.filter((p) => snakes.has(p.id)).map((p) => p.name + "'s line was " + metres(board.lengthOf(p.id)) + " long").join();
   const length = board.lengthOf(myId);
   const best = Number(localStorage.best) || 0;
   if (length > best) localStorage.best = length;
@@ -646,4 +659,4 @@ for (const hint of all("#hints p")) {
 // ---------------------------------------------------------------- start
 
 // The page was reloaded in the middle of a game, or the app has already asked for the name.
-if (sessionStorage.joined || (inApp && params.has("name"))) join();
+if (onTv || sessionStorage.joined || (inApp && params.has("name"))) join();

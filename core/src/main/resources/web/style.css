@@ -430,6 +430,30 @@ body[data-touch] #rotate { place-items: center; position: fixed; inset: 0; paddi
   #game.above .effects { position: absolute; top: 25px; left: 0; }
   #game.above .effect { width: 17px; }
 }
+/* A TV: everything a bit bigger, and nothing to press. */
+body[data-tv] { cursor: none; font-size: 20px; }
+body[data-tv] :is(#lobby .links, #lobby .go, #tools, #views, #results .links :not(p)) { display: none; }
+body[data-tv] #lobby { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 20px 56px; }
+body[data-tv] #lobby-note { min-height: 2.7em; text-wrap: balance; }
+body[data-tv] #replay-note span { display: none; }
+body[data-tv] .wordmark { grid-area: auto / 1 / auto / -1; width: 330px; margin: 0 auto 8px; }
+body[data-tv] #lobby-players li { min-height: 48px; font-size: 25px; }
+body[data-tv] #lobby-players .tag { font-size: 20px; }
+body[data-tv] .box { width: 30px; }
+body[data-tv] #qr { width: 270px; }
+body[data-tv] :is(#address, #lobby-note, #results-note) { font-size: 20px; }
+body[data-tv] #game.above #scores { right: 16px; }
+body[data-tv] #game.above #scores .points { font-size: 30px; }
+body[data-tv] #game.above #scores .name { font-size: 20px; }
+body[data-tv] #scores .goal { font-size: 17px; }
+body[data-tv] #standings { width: 680px; }
+body[data-tv] #standings li { grid-template-columns: 170px 1fr 44px 40px 30px; height: 44px; font-size: 22px; }
+body[data-tv] #standings .points { font-size: 28px; }
+body[data-tv] #standings .gain { font-size: 20px; }
+body[data-tv] #ranking .name { font-size: 25px; }
+body[data-tv] #ranking .title { font-size: 18px; }
+body[data-tv] #ranking .points { font-size: 34px; }
+
 /* The keyboard is open on a phone held sideways. */
 @media (max-height: 260px) and (orientation: landscape) { .howto { display: none; } }
 @media (prefers-reduced-motion: reduce) {

@@ -11,6 +11,9 @@ fun pageUrl(address: String, name: String, hostKey: String? = null): String {
     return if (hostKey == null) page else "$page&host=$hostKey"
 }
 
+/** The page that shows the game on a TV to everyone in the room, without playing. */
+fun tvPageUrl(address: String) = "$address/?tv"
+
 /** Turns an address typed from the host's screen into the game's URL, or null if it isn't one. */
 fun gameUrl(typed: String): String? {
     val parts = ADDRESS.matchEntire(typed.trim())?.groupValues?.drop(1) ?: return null

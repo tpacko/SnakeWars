@@ -39,6 +39,11 @@ class GameAddressTest {
     }
 
     @Test
+    fun aTvOnlyWatches() {
+        assertEquals("http://127.0.0.1:8080/?tv", tvPageUrl("http://127.0.0.1:8080"))
+    }
+
+    @Test
     fun anyNameSurvivesTheTrip() {
         val url = pageUrl("http://10.0.0.1:8080", " Žofie & #1? ")
         assertEquals("http://10.0.0.1:8080/?app=1&name=%C5%BDofie+%26+%231%3F", url)

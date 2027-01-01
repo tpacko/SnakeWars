@@ -8,6 +8,8 @@
     <string name="problem_hosting">The game couldn\'t start. Close other apps that share files or screens, then try again.</string>
     <string name="problem_unreachable">Couldn\'t reach that game. Check that you\'re on the same Wi-Fi as the host, then try again.</string>
 
+    <string name="try_again">Try again</string>
+
     <string name="looking">Looking for games…</string>
     <string name="looking_hint">Ask someone on this Wi-Fi to tap Host a game.</string>
     <string name="found">Tap a game to join</string>
@@ -22,6 +24,7 @@
     <string name="leave_yes">Leave</string>
     <string name="leave_hosting">End the game for everyone?</string>
     <string name="leave_hosting_detail">You\'re hosting, so nobody can play on without you.</string>
+    <string name="leave_tv_detail">The TV runs the game, so nobody can play on without it.</string>
     <string name="leave_hosting_yes">End game</string>
     <string name="keep_playing">Keep playing</string>
 </resources>

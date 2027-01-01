@@ -28,8 +28,8 @@ interface Connection {
  * One game and everyone in it: who sits where, the rounds of a match, and the score.
  *
  * Players talk to it in small JSON messages, and it answers the same way:
- * - in: `join` (token, name, favourite color, host key), `turn` (d: -1, 0, 1), `color` (c), `ready` (on),
- *   and from the host `settings` (speed, length, off: the power-ups they don't want), `start`, `pause` (on),
+ * - in: `join` (token, name, favourite color, host key), `watch` (a TV that shows the game but doesn't play),
+ *   `turn` (d: -1, 0, 1), `color` (c), `ready` (on), and from the host `settings` (speed, length, off: the power-ups they don't want), `start`, `pause` (on),
  *   `stop` and `clearRecords`
  * - out: `welcome`, `full`, `state` (whenever anything but positions changes), `round` (all snakes with
  *   the trails they have so far, and all power-ups), `f` (new positions, once per tick), `item` (a new
@@ -39,14 +39,15 @@ interface Connection {
  * Not thread safe: every call must come from the same thread.
  */
 class Room(
-    private val hostKey: String,
+    /** Whoever joins with it is the host. Without one, as on a TV, the first player is, and passes it on when they leave. */
+    private val hostKey: String?,
     private val records: Records = Records(),
     private val random: Random = Random.Default,
     private var powerUps: Set<PowerUp> = PowerUp.entries.toSet(),
     private val starts: (List<Int>) -> List<Start> = { randomStarts(it, Random.Default) },
 ) {
     /** [named] is false if the player didn't give a name and got one from us. */
-    private class Seat(val id: Int, var token: String, val name: String, val named: Boolean, val isHost: Boolean, var color: String) {
+    private class Seat(val id: Int, var token: String, val name: String, val named: Boolean, var isHost: Boolean, var color: String) {
         var connection: Connection? = null
 
         /** For the next match, or between two rounds for the next one. The host can start without the others. */
@@ -69,6 +70,7 @@ class Room(
     }
 
     private val seats = mutableListOf<Seat>()
+    private val screens = mutableListOf<Connection>()
     private var phase = Phase.LOBBY
     private var speed = Speed.NORMAL
     private var length = MatchLength.NORMAL
@@ -94,6 +96,7 @@ class Room(
         val seat = seats.find { it.connection === connection }
         when (message.text("t")) {
             "join" -> if (seat == null) join(connection, message)
+            "watch" -> if (seat == null && connection !in screens) watch(connection)
             "turn" -> if (seat != null) turn(seat, message.number("d") ?: return)
             "color" -> if (seat != null) pickColor(seat, message.text("c") ?: return)
             "ready" -> if (seat != null) setReady(seat, message.flag("on") ?: return)
@@ -116,6 +119,7 @@ class Room(
     }
 
     fun disconnected(connection: Connection) {
+        if (screens.remove(connection)) return
         val seat = seats.find { it.connection === connection } ?: return
         seat.connection = null
         seat.turn = 0
@@ -124,7 +128,7 @@ class Room(
         broadcastState()
     }
 
-    /** Freezes the game while the host's phone is busy with something else. */
+    /** Freezes the game while the phone or TV that runs it is busy with something else. */
     fun setPaused(paused: Boolean) {
         if (hostAway == paused) return
         hostAway = paused
@@ -163,11 +167,12 @@ class Room(
     private fun join(connection: Connection, message: JsonObject) {
         val token = message.text("token")?.take(64)?.ifBlank { null } ?: return
         val name = message.text("name").orEmpty().filterNot { it.isISOControl() }.trim().take(MAX_NAME_LENGTH).trim()
-        val isHost = message.text("host") == hostKey
+        val isHost = hostKey != null && message.text("host") == hostKey
+        fun fits(seat: Seat) = hostKey == null || seat.isHost == isHost
 
         // Someone who scans the code again gets a new token, so their name is enough to reclaim a seat they left.
-        val seat = seats.find { it.token == token && it.isHost == isHost }
-            ?: seats.find { !it.online && it.name == name && it.isHost == isHost }
+        val seat = seats.find { it.token == token && fits(it) }
+            ?: seats.find { !it.online && it.name == name && fits(it) }
             ?: takeFreeSeat(token, name, isHost, message.text("color"))
         if (seat == null) {
             connection.send(buildJsonObject { put("t", "full") }.toString())
@@ -178,12 +183,25 @@ class Room(
         seat.token = token
         seat.connection = connection
         previous?.close()
+        passOnHosting()
 
+        welcome(connection, seat)
+        broadcastState()
+    }
+
+    private fun watch(connection: Connection) {
+        screens += connection
+        welcome(connection, seat = null)
+        connection.send(describeState())
+    }
+
+    /** Everything a newcomer has missed, except for the state. */
+    private fun welcome(connection: Connection, seat: Seat?) {
         connection.send(
             buildJsonObject {
                 put("t", "welcome")
-                put("id", seat.id)
-                put("host", seat.isHost)
+                put("id", seat?.id ?: 0)
+                put("host", seat?.isHost == true)
                 put("width", Rules.ARENA_WIDTH.toInt())
                 put("height", Rules.ARENA_HEIGHT.toInt())
                 put("radius", Rules.RADIUS)
@@ -194,13 +212,23 @@ class Room(
         )
         if (phase != Phase.LOBBY) round?.let { connection.send(describe(it, isNew = false)) }
         if (phase == Phase.MATCH_OVER) results?.let(connection::send)
-        broadcastState()
+    }
+
+    /** Finds a host among the players if nobody has the key. One who drops out of a round has until it ends to come back. */
+    private fun passOnHosting() {
+        if (hostKey != null) return
+        val host = seats.find { it.isHost }
+        val inRound = !paused && (phase == Phase.COUNTDOWN || phase == Phase.PLAYING)
+        if (host != null && (host.online || inRound)) return
+        val next = seats.find { it.online } ?: return
+        host?.isHost = false
+        next.isHost = true
     }
 
     private fun takeFreeSeat(token: String, name: String, isHost: Boolean, favourite: String?): Seat? {
-        val keptForHost = if (isHost || seats.any { it.isHost }) 0 else 1
+        val keptForHost = if (hostKey == null || isHost || seats.any { it.isHost }) 0 else 1
         if (seats.size + keptForHost >= Rules.MAX_PLAYERS) {
-            seats -= seats.find { !it.online && !it.isHost } ?: return null
+            seats -= seats.find { !it.online && (hostKey == null || !it.isHost) } ?: return null
         }
         val id = (1..Rules.MAX_PLAYERS).first { id -> seats.none { it.id == id } }
         val color = favourite?.takeIf { isFree(it) } ?: Palette.DEFAULTS.first { isFree(it) }
@@ -363,13 +391,20 @@ class Room(
 
     private fun broadcast(text: String) {
         for (seat in seats) seat.connection?.send(text)
+        for (screen in screens) screen.send(text)
     }
 
-    private fun broadcastState() = broadcast(
+    private fun broadcastState() {
+        passOnHosting()
+        broadcast(describeState())
+    }
+
+    private fun describeState() =
         buildJsonObject {
             put("t", "state")
             put("phase", phase.wireName)
             put("paused", paused)
+            put("tvAway", hostAway && hostKey == null)
             put("waiting", waiting)
             put("count", if (phase == Phase.COUNTDOWN) (ticksLeft + Rules.TICKS_PER_SECOND - 1) / Rules.TICKS_PER_SECOND else 0)
             put("round", roundNumber)
@@ -392,8 +427,7 @@ class Room(
                     putJsonArray("effects") { if (round?.isOver == false) snake?.let { addEffects(it) } }
                 }
             }
-        }.toString(),
-    )
+        }.toString()
 
     /** As [kind, ticks left]. */
     private fun JsonArrayBuilder.addEffects(snake: Snake) {

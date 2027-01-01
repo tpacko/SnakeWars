@@ -42,10 +42,10 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * Hosts one [Room] on the local network: the game page over HTTP, and the game itself over a WebSocket.
  *
- * Whoever joins with [hostKey] controls the match.
+ * Whoever joins with [hostKey] controls the match. Without a key it is the first player, for hosts that only show the game.
  */
 class GameServer(
-    hostKey: String,
+    hostKey: String?,
     private val preferredPort: Int = 8080,
     private val addresses: () -> List<String> = ::lanAddresses,
     private val records: Records = Records(),

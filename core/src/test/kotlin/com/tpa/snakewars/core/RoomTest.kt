@@ -1149,4 +1149,194 @@ class RoomTest {
         val widths = host.ofType("f").map { it.getValue("s").jsonArray[0].jsonArray.number(3) }.toSet()
         assertEquals(setOf(0f, Rules.RADIUS), widths)
     }
+
+    /** A game shown on a TV, where nobody has the key. */
+    private fun onTv(): Player {
+        room = Room(hostKey = null, powerUps = emptySet(), starts = lanes)
+        return tv()
+    }
+
+    private fun tv() = Player("TV").apply {
+        taps = false
+        say("""{"t":"watch"}""")
+    }
+
+    private val Player.hostName get() = state.players.filter { it.flag("host") }.joinToString { it.text("name") }
+
+    @Test
+    fun aTvSeesEveryoneButTakesNoSeat() {
+        val tv = onTv()
+        val players = List(5) { guest("G$it") }
+        assertTrue(players.all { it.ofType("welcome").size == 1 })
+        assertEquals(List(5) { "G$it" }, tv.state.players.map { it.text("name") })
+        assertEquals(0, tv.id)
+        assertFalse(tv.ofType("welcome").single().flag("host"))
+        assertEquals(1, guest("Late").ofType("full").size)
+    }
+
+    @Test
+    fun theFirstPlayerIsTheHostOfAGameOnTv() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        val leo = guest("Leo")
+        assertTrue(ann.ofType("welcome").single().flag("host"))
+        assertFalse(leo.ofType("welcome").single().flag("host"))
+        assertEquals("Ann", tv.hostName)
+        tv.start()
+        leo.start()
+        assertEquals("lobby", tv.phase)
+        ann.start()
+        assertEquals("countdown", tv.phase)
+        assertEquals("points for two players", 5, tv.state.int("target"))
+    }
+
+    @Test
+    fun aTvHearsAllThatThePlayersHear() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        guest("Leo")
+        ann.start()
+        ann.tickUntil("matchOver", 20_000)
+        val began = { player: Player -> player.messages.dropWhile { it.text("t") != "round" } }
+        assertEquals(began(ann), began(tv))
+    }
+
+    @Test
+    fun aTvThatOpensLateSeesTheRoundAndTheResults() {
+        onTv()
+        val ann = guest("Ann")
+        guest("Leo")
+        ann.start()
+        ann.tickUntil("playing")
+        tick(10)
+        assertEquals(listOf("welcome", "round", "state"), tv().messages.map { it.text("t") })
+        ann.tickUntil("matchOver", 20_000)
+        assertEquals(1, tv().ofType("results").size)
+    }
+
+    @Test
+    fun nobodyWaitsForTheTv() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        guest("Leo")
+        ann.start()
+        ann.tickUntil("roundOver")
+        ann.tickUntil("countdown", Rules.ROUND_OVER_TICKS + 5)
+        assertEquals("countdown", tv.phase)
+    }
+
+    @Test
+    fun aTvThatIsSwitchedOffHearsNothingMore() {
+        val tv = onTv()
+        tv.leave()
+        val before = tv.messages.size
+        guest("Ann")
+        assertEquals(before, tv.messages.size)
+    }
+
+    @Test
+    fun aTvCanAlsoShowAGameHostedByAPhone() {
+        val host = host()
+        val tv = tv()
+        guest("Ann")
+        assertEquals(host.state, tv.state)
+        assertEquals("Host", tv.hostName)
+    }
+
+    @Test
+    fun theNextPlayerTakesOverWhenTheHostLeavesTheLobby() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        val leo = guest("Leo")
+        ann.leave()
+        assertEquals("Leo", tv.hostName)
+        leo.start()
+        assertEquals("countdown", tv.phase)
+    }
+
+    @Test
+    fun aHostWhoDropsOutOfARoundComesBackAsTheHost() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        guest("Leo")
+        guest("Mia")
+        ann.start()
+        ann.tickUntil("playing")
+        ann.leave()
+        assertEquals("Ann", tv.hostName)
+        val back = Player("Ann").join()
+        assertTrue(back.ofType("welcome").single().flag("host"))
+        assertEquals(3, tv.state.players.size)
+    }
+
+    @Test
+    fun someoneElseHostsIfTheHostIsNotBackWhenTheRoundEnds() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        val leo = guest("Leo")
+        val mia = guest("Mia").apply { taps = false }
+        ann.start()
+        ann.tickUntil("playing")
+        ann.leave()
+        leo.tickUntil("roundOver")
+        assertEquals("Leo", tv.hostName)
+        tick(Rules.ROUND_OVER_TICKS + 5)
+        assertEquals("roundOver", mia.phase)
+        leo.start()
+        tick(1)
+        assertEquals("countdown", mia.phase)
+        assertFalse(Player("Ann").join().ofType("welcome").single().flag("host"))
+    }
+
+    @Test
+    fun aPauseDoesNotOutliveTheHostWhoAskedForIt() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        val leo = guest("Leo")
+        ann.start()
+        ann.tickUntil("playing")
+        ann.pause(true)
+        ann.leave()
+        assertEquals("Leo", tv.hostName)
+        leo.pause(false)
+        assertEquals("countdown", tv.phase)
+    }
+
+    @Test
+    fun theFirstOneBackHostsAfterEveryoneHasLeft() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        val leo = guest("Leo")
+        ann.start()
+        ann.tickUntil("playing")
+        ann.leave()
+        leo.leave()
+        tv.tickUntil("lobby")
+        assertEquals(0, tv.state.players.size)
+        assertTrue(guest("Mia").ofType("welcome").single().flag("host"))
+    }
+
+    @Test
+    fun playersAreToldWhenTheTvShowsSomethingElse() {
+        onTv()
+        val ann = guest("Ann")
+        guest("Leo")
+        ann.start()
+        ann.tickUntil("playing")
+        assertFalse(ann.state.flag("tvAway"))
+        room.setPaused(true)
+        assertTrue(ann.state.flag("tvAway"))
+        assertTrue(ann.state.flag("paused"))
+        room.setPaused(false)
+        assertFalse(ann.state.flag("tvAway"))
+        assertEquals("countdown", ann.phase)
+    }
+
+    @Test
+    fun aHostingPhoneIsNoTv() {
+        val host = host()
+        host.start()
+        room.setPaused(true)
+        assertFalse(host.state.flag("tvAway"))
+    }
 }

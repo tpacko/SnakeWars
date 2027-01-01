@@ -52,18 +52,23 @@ class SnakeWarsModel(application: Application) : AndroidViewModel(application) {
         settings.edit { putString(NAME, playerName) }
     }
 
-    fun host() {
+    fun host() = host(UUID.randomUUID().toString())
+
+    /** Nobody plays on the TV itself, so the first player decides when to start. */
+    fun hostOnTv() = host(hostKey = null)
+
+    private fun host(hostKey: String?) {
         if (starting) return
         starting = true
         problem = null
         viewModelScope.launch {
-            val hostKey = UUID.randomUUID().toString()
             val newServer = GameServer(hostKey, records = records)
             try {
                 val (port, address) = withContext(Dispatchers.IO) { newServer.start() to lanAddresses().firstOrNull() }
                 server = newServer
                 announcer.start(playerName.ifBlank { deviceName() }.trim(), port, address)
-                screen = Screen.Game(pageUrl("http://127.0.0.1:$port", playerName, hostKey), hosting = true)
+                val page = "http://127.0.0.1:$port"
+                screen = Screen.Game(if (hostKey == null) tvPageUrl(page) else pageUrl(page, playerName, hostKey), hosting = true)
             } catch (e: Exception) {
                 Log.e("SnakeWars", "Hosting failed", e)
                 thread { newServer.stop() }

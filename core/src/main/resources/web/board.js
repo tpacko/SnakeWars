@@ -1,4 +1,5 @@
-// Draws the arena: the lines on one canvas that is only ever added to, everything that moves on another.
+// Draws the arena: the lines on one canvas that is only ever added to, everything that moves on another, along with
+// the newest bit of each line.
 // Lengths are arena units, so the picture is the same on every screen.
 
 import { drawItem } from "./powerups.js";
@@ -30,6 +31,12 @@ const POP_MS = 220;
 const FLASH_MS = 500;
 const DIM_MS = 300;
 
+/**
+ * How many steps are added to the lines at once. Any change to a canvas costs as much as painting all of it, and
+ * a TV can't do that twice for every frame.
+ */
+const STEPS_AT_ONCE = 30;
+
 /** How far this player sees when the lights are out, and where it is completely dark. */
 const SIGHT = 120;
 const DARKNESS = 190;
@@ -43,8 +50,8 @@ let myId = 0;
 let wipeStarted = 0; // While the eraser is at work, the old lines are still on the canvas.
 
 /**
- * id -> { id, x, y, angle, pen, radius, joined, path: [x, y, pen, ...], wiped, color }.
- * A pen is half the width of the line, or 0 in a gap. [joined] counts the steps drawn since the last gap.
+ * id -> { id, x, y, angle, pen, radius, path: [x, y, pen, ...], added, wiped, color }.
+ * A pen is half the width of the line, or 0 in a gap. [added] is the last step that is on the canvas with the lines.
  * There is one step in the path for every tick, so all of it can be shown again. [wiped] has the pens that were
  * erased since, as step -> { pen, tick }.
  */
@@ -52,7 +59,7 @@ export const snakes = new Map();
 const items = new Map(); // id -> { kind, x, y, at, taken }
 export const itemsSoFar = []; // All of this round, as { id, kind, x, y, from, until }, in ticks.
 let flashedAt = -FLASH_MS; // When all lines were wiped off.
-let lights = { on: true, at: -DIM_MS };
+let lights = { on: true, at: -DIM_MS, around: [] }; // The snakes whose surroundings can still be seen.
 let wallsOpenUntil = 0; // For this player's snake.
 const labels = []; // { text, x, y, color, at }
 const dust = []; // { x, y, vx, vy, size, color, at }
@@ -76,14 +83,18 @@ export function place(left, top, width) {
 }
 export const ratio = () => arena.width / arena.height;
 
+/** [id] is 0 on a TV. */
 export function update(nextState, id) {
   state = nextState;
   myId = id;
   const me = state.players.find((p) => p.id === id);
   const walls = me?.effects.find(([kind]) => kind === "walls");
   wallsOpenUntil = walls ? performance.now() + walls[1] * 1000 / 60 : 0;
-  const on = !has(me, "dark");
-  if (on !== lights.on) lights = { on, at: performance.now() };
+  // A TV shows only what those in the dark see anyway, or else they could just look up.
+  const inTheDark = state.players.filter((p) => (!id || p === me) && has(p, "dark")).map((p) => p.id);
+  const on = !inTheDark.length;
+  if (on !== lights.on) lights = { on, at: performance.now(), around: lights.around };
+  if (!on) lights.around = inTheDark;
   requestDraw();
 }
 
@@ -91,12 +102,13 @@ const has = (player, wanted) => !!player?.effects.some(([kind]) => kind === want
 
 export function beginRound(list, isNew, lying) {
   const wipe = isNew && snakes.size > 0 && !calm;
+  if (wipe && !wipeStarted) drawNewSteps(true);
   snakes.clear();
   labels.length = dust.length = 0;
   for (const [id, x, y, angle, path, color] of list) {
     let radius = arena.radius;
     for (let i = 2; i < path.length; i += 3) radius = path[i] || radius;
-    snakes.set(id, { id, x, y, angle, pen: path[path.length - 1], radius, joined: 0, path, wiped: new Map(), color });
+    snakes.set(id, { id, x, y, angle, pen: path[path.length - 1], radius, path, added: 0, wiped: new Map(), color });
   }
   items.clear();
   itemsSoFar.length = 0;
@@ -124,17 +136,7 @@ export function advance(id, x, y, pen) {
   if (!snake) return;
   if (wipeStarted) redrawTrails(); // The page was asleep during the countdown.
   const jumped = jumps(snake.x, snake.y, x, y);
-  if (pen) {
-    snake.joined = snake.pen && !jumped ? snake.joined + 1 : 0;
-    trails.strokeStyle = snake.color;
-    trails.lineWidth = pen * 2;
-    trails.beginPath();
-    trails.moveTo(x - 0.01, y);
-    // Goes over the last few steps again, or else the round ends of all these short lines would show as beads.
-    for (let i = 1; i <= Math.min(3, snake.joined); i++) trails.lineTo(snake.path[snake.path.length - 3 * i], snake.path[snake.path.length - 3 * i + 1]);
-    trails.stroke();
-    snake.radius = pen;
-  }
+  if (pen) snake.radius = pen;
   if (!jumped && (x !== snake.x || y !== snake.y)) snake.angle = Math.atan2(y - snake.y, x - snake.x);
   snake.x = x;
   snake.y = y;
@@ -176,8 +178,6 @@ export function erase(x, y, radius) {
       path[i + 2] = 0;
     }
     snake.pen = path[path.length - 1];
-    snake.joined = 0;
-    while (snake.pen && snake.joined < 3 && path[path.length - 4 - 3 * snake.joined]) snake.joined++;
   }
   redrawTrails();
   if (isWholeBoard(radius)) flashedAt = calm ? flashedAt : performance.now();
@@ -249,7 +249,21 @@ function redrawTrails() {
   trails.setTransform(scale, 0, 0, scale, 0, 0);
   trails.lineCap = trails.lineJoin = "round";
   cleanBoard(0, 0, arena.width, arena.height);
-  for (const snake of snakes.values()) drawLine(trails, snake);
+  for (const snake of snakes.values()) {
+    drawLine(trails, snake);
+    snake.added = ticksOf(snake);
+  }
+}
+
+/** Draws what the lines have grown by since they were last added to, and adds it once it is enough. */
+function drawNewSteps(add = false) {
+  for (const snake of snakes.values()) add ||= ticksOf(snake) - snake.added >= STEPS_AT_ONCE;
+  for (const snake of snakes.values()) {
+    if (ticksOf(snake) === snake.added) continue;
+    // Goes over the last few steps again, or else the round ends would show as beads.
+    drawLine(add ? trails : heads, snake, Math.max(0, snake.added - 2));
+    if (add) snake.added = ticksOf(snake);
+  }
 }
 
 /** A snake's pen at one step of its path, as it was at some [tick]. */
@@ -290,7 +304,9 @@ function draw(now) {
   heads.setTransform(1, 0, 0, 1, 0, 0);
   heads.clearRect(0, 0, headsCanvas.width, headsCanvas.height);
   heads.setTransform(scale, 0, 0, scale, 0, 0);
+  heads.lineCap = heads.lineJoin = "round";
   if (wipeStarted) drawEraser(now);
+  else drawNewSteps();
 
   drawItems(now);
   drawOpenWalls(now);
@@ -346,20 +362,44 @@ function drawFlash(now) {
   requestDraw();
 }
 
-/** Leaves only what is close to this player's snake. */
+/** Leaves only what is close to this player's snake, or on a TV to any that the lights are out for. */
 function drawDarkness(now) {
   const age = calm ? 1 : Math.min(1, Math.max(0, now - lights.at) / DIM_MS);
-  const snake = snakes.get(myId);
+  const around = lights.around.map((id) => snakes.get(id)).filter(Boolean);
   if (age < 1) requestDraw();
   else if (lights.on) return;
-  if (!snake) return;
-  const shade = heads.createRadialGradient(snake.x, snake.y, SIGHT, snake.x, snake.y, DARKNESS);
-  shade.addColorStop(0, "transparent");
-  shade.addColorStop(1, SURROUND);
+  if (!around.length) return;
   heads.globalAlpha = lights.on ? 1 - age : age;
-  heads.fillStyle = shade;
-  heads.fillRect(0, 0, arena.width, arena.height);
+  if (around.length > 1) heads.drawImage(shadeAround(around), 0, 0, arena.width, arena.height);
+  else {
+    heads.fillStyle = shadeFrom(heads, around[0], "transparent", SURROUND);
+    heads.fillRect(0, 0, arena.width, arena.height);
+  }
   heads.globalAlpha = 1;
+}
+
+function shadeFrom(context, { x, y }, near, far) {
+  const shade = context.createRadialGradient(x, y, SIGHT, x, y, DARKNESS);
+  shade.addColorStop(0, near);
+  shade.addColorStop(1, far);
+  return shade;
+}
+
+/** Darkness with several holes. It is soft enough to be drawn small. */
+const shadeCanvas = document.createElement("canvas");
+function shadeAround(list) {
+  const context = shadeCanvas.getContext("2d");
+  shadeCanvas.width = arena.width / 4;
+  shadeCanvas.height = arena.height / 4;
+  context.scale(.25, .25);
+  context.fillStyle = SURROUND;
+  context.fillRect(0, 0, arena.width, arena.height);
+  context.globalCompositeOperation = "destination-out";
+  for (const snake of list) {
+    context.fillStyle = shadeFrom(context, snake, SURROUND, "transparent");
+    context.fillRect(0, 0, arena.width, arena.height);
+  }
+  return shadeCanvas;
 }
 
 /** Wipes last round's lines off in three strokes, like a duster would. */

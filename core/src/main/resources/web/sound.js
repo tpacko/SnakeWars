@@ -1,5 +1,5 @@
 // Short chalkboard noises, made on the spot so there is nothing to download.
-// Everyone sits in the same room with their own device, so what happens to others stays quiet.
+// Everyone sits in the same room with their own device, so what happens to others stays quiet. A TV plays it all.
 
 let context = null;
 let noise = null;
