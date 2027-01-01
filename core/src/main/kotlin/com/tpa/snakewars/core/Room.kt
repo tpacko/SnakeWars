@@ -29,8 +29,8 @@ interface Connection {
  *
  * Players talk to it in small JSON messages, and it answers the same way:
  * - in: `join` (token, name, favourite color, host key), `watch` (a TV that shows the game but doesn't play),
- *   `turn` (d: -1, 0, 1), `color` (c), `ready` (on), and from the host `settings` (speed, length, off: the power-ups they don't want), `start`, `pause` (on),
- *   `stop` and `clearRecords`
+ *   `turn` (d: -1, 0, 1), `color` (c), `ready` (on), and from the host `settings` (speed, length, off: the power-ups they don't want), `addBot` (level),
+ *   `botLevel` (id, level), `removeBot` (id), `start`, `pause` (on), `stop` and `clearRecords`
  * - out: `welcome`, `full`, `state` (whenever anything but positions changes), `round` (all snakes with
  *   the trails they have so far, and all power-ups), `f` (new positions, once per tick), `item` (a new
  *   power-up), `pick` (who got which, and what it did to whom), `erase` (where lines are gone), `crash`
@@ -46,19 +46,29 @@ class Room(
     private var powerUps: Set<PowerUp> = PowerUp.entries.toSet(),
     private val starts: (List<Int>) -> List<Start> = { randomStarts(it, Random.Default) },
 ) {
-    /** [named] is false if the player didn't give a name and got one from us. */
-    private class Seat(val id: Int, var token: String, val name: String, val named: Boolean, var isHost: Boolean, var color: String) {
+    /** [named] is false if the player didn't give a name and got one from us. [bot] is how well the computer plays here, or null for a person. */
+    private class Seat(
+        val id: Int,
+        var token: String,
+        val name: String,
+        val named: Boolean,
+        var isHost: Boolean,
+        var color: String,
+        var bot: BotLevel? = null,
+    ) {
         var connection: Connection? = null
+        val isBot get() = bot != null
 
         /** For the next match, or between two rounds for the next one. The host can start without the others. */
         var ready = false
+            get() = field || isBot
         var score = 0
         var turn = 0
         var stats = PlayerStats()
 
         /** The score after each round of this match. */
         val progress = mutableListOf<Int>()
-        val online get() = connection != null
+        val online get() = connection != null || isBot
     }
 
     private enum class Phase(val wireName: String) {
@@ -76,6 +86,12 @@ class Room(
     private var length = MatchLength.NORMAL
     private var round: Round? = null
     private var roundNumber = 0
+
+    /** Who steers the snakes of this round that no person does, by id. */
+    private val pilots = mutableMapOf<Int, Pilot>()
+
+    /** Where snakes went in this tick, until everyone has been told. */
+    private val moves = mutableListOf<String>()
 
     /** Points needed to win, or 0 while the host practises alone. */
     private var target = 0
@@ -107,6 +123,9 @@ class Room(
     private fun receiveFromHost(message: JsonObject) {
         when (message.text("t")) {
             "settings" -> choose(message.text("speed"), message.text("length"), message.texts("off"))
+            "addBot" -> addBot(message.level() ?: return)
+            "botLevel" -> bot(message)?.let { changeLevel(it, message.level() ?: return) }
+            "removeBot" -> bot(message)?.let(::removeBot)
             "start" -> when {
                 paused -> Unit
                 phase == Phase.ROUND_OVER -> everyoneIsReady()
@@ -220,34 +239,72 @@ class Room(
         val host = seats.find { it.isHost }
         val inRound = !paused && (phase == Phase.COUNTDOWN || phase == Phase.PLAYING)
         if (host != null && (host.online || inRound)) return
-        val next = seats.find { it.online } ?: return
+        val next = seats.find { it.online && !it.isBot } ?: return
         host?.isHost = false
         next.isHost = true
     }
 
     private fun takeFreeSeat(token: String, name: String, isHost: Boolean, favourite: String?): Seat? {
         val keptForHost = if (hostKey == null || isHost || seats.any { it.isHost }) 0 else 1
-        if (seats.size + keptForHost >= Rules.MAX_PLAYERS) {
-            seats -= seats.find { !it.online && (hostKey == null || !it.isHost) } ?: return null
+        val former = if (seats.size + keptForHost < Rules.MAX_PLAYERS) null else {
+            seats.find { !it.online && (hostKey == null || !it.isHost) } ?: seats.findLast { it.isBot } ?: return null
         }
-        val id = (1..Rules.MAX_PLAYERS).first { id -> seats.none { it.id == id } }
-        val color = favourite?.takeIf { isFree(it) } ?: Palette.DEFAULTS.first { isFree(it) }
-        return Seat(id, token, unusedName(name.ifEmpty { "Player $id" }), name.isNotEmpty(), isHost, color).also { seat ->
-            repeat(seats.maxOfOrNull { it.progress.size } ?: 0) { seat.progress += 0 }
-            seats += seat
-            seats.sortBy(Seat::id)
-        }
+        if (former != null) seats -= former
+        val id = former?.id ?: freeId()
+        // Whoever takes over from the computer in the middle of a match gets its snake too, which has a colour already.
+        val color = former?.takeIf { it.isBot && phase != Phase.LOBBY }?.color ?: favourite?.takeIf { isFree(it) } ?: unusedColor()
+        return Seat(id, token, unusedName(name.ifEmpty { "Player $id" }), name.isNotEmpty(), isHost, color).also(::sitDown)
+    }
+
+    private fun freeId() = (1..Rules.MAX_PLAYERS).first { id -> seats.none { it.id == id } }
+
+    private fun unusedColor() = Palette.DEFAULTS.first { isFree(it) && seats.none { seat -> seat.isBot && looksLike(seat, it) } }
+
+    private fun sitDown(seat: Seat) {
+        repeat(seats.maxOfOrNull { it.progress.size } ?: 0) { seat.progress += 0 }
+        seats += seat
+        seats.sortBy(Seat::id)
+        yieldColors()
+    }
+
+    private fun addBot(level: BotLevel) {
+        if (phase != Phase.LOBBY || seats.size == Rules.MAX_PLAYERS) return
+        val name = BOT_NAMES.firstOrNull { name -> seats.none { it.name.equals(name, ignoreCase = true) } } ?: unusedName(BOT_NAMES.first())
+        sitDown(Seat(freeId(), token = "", name, named = false, isHost = false, unusedColor(), level))
+        broadcastState()
+    }
+
+    private fun bot(message: JsonObject) = message.number("id")?.let(::seat)?.takeIf { it.isBot && phase == Phase.LOBBY }
+
+    private fun changeLevel(seat: Seat, level: BotLevel) {
+        seat.bot = level
+        broadcastState()
+    }
+
+    private fun removeBot(seat: Seat) {
+        seats -= seat
+        broadcastState()
     }
 
     private fun unusedName(name: String) =
         (sequenceOf(name) + generateSequence(2) { it + 1 }.map { "$name $it" }).first { it !in seats.map(Seat::name) }
 
+    private fun looksLike(seat: Seat, color: String) = Palette.distance(seat.color, color) < Palette.MIN_DISTANCE
+
+    /** For a person. In the lobby, the computer gives up its colours. */
     private fun isFree(color: String, seat: Seat? = null) =
-        Palette.isColor(color) && seats.none { it !== seat && Palette.distance(it.color, color) < Palette.MIN_DISTANCE }
+        Palette.isColor(color) && seats.none { it !== seat && !(it.isBot && phase == Phase.LOBBY) && looksLike(it, color) }
+
+    /** Gives every AI player another colour if a person has picked theirs. */
+    private fun yieldColors() {
+        if (phase != Phase.LOBBY) return
+        for (bot in seats) if (bot.isBot && seats.any { !it.isBot && looksLike(it, bot.color) }) bot.color = unusedColor()
+    }
 
     private fun pickColor(seat: Seat, color: String) {
         if (phase != Phase.LOBBY || !isFree(color, seat)) return
         seat.color = color
+        yieldColors()
         broadcastState()
     }
 
@@ -272,7 +329,9 @@ class Room(
 
     private fun turn(seat: Seat, direction: Int) {
         seat.turn = direction
-        round?.steer(seat.id, direction)
+        // Someone who has just got a snake from the computer steers it from their first turn on.
+        if (direction != 0 && pilots.remove(seat.id) != null) broadcastState()
+        if (seat.id !in pilots) round?.steer(seat.id, direction)
     }
 
     private fun startMatch() {
@@ -295,7 +354,8 @@ class Room(
         for (seat in seats) seat.ready = false
         val players = seats.filter { it.online }
         val round = Round(starts(players.map { it.id }), speed, powerUps, random)
-        for (seat in players) round.steer(seat.id, seat.turn)
+        pilots.clear()
+        for (seat in players) seat.bot?.let { pilots[seat.id] = Pilot(it, random) } ?: round.steer(seat.id, seat.turn)
         this.round = round
         roundNumber++
         waiting = false
@@ -308,13 +368,23 @@ class Room(
 
     private fun play() {
         val round = round ?: return
+        var steps = if (isLeftToBots) FAST_FORWARD else 1
+        while (steps-- > 0 && phase == Phase.PLAYING) step(round)
+        tellMoves()
+    }
+
+    /** Nobody wants to wait long for snakes that no person steers. */
+    private val isLeftToBots get() = phase == Phase.PLAYING && round?.snakes?.none { it.alive && seat(it.id)?.isBot != true } == true
+
+    private fun step(round: Round) {
         val moving = round.snakes.filter { it.alive }
         // Decided only now, so whoever drops out during a pause or countdown has until it ends to come back.
         for (snake in moving) if (seats.none { it.id == snake.id && it.online }) round.kill(snake.id)
+        for (snake in moving) pilots[snake.id]?.let { round.steer(snake.id, it.steer(round, snake)) }
         val itemsBefore = round.items
         val effectsBefore = round.snakes.sumOf { it.effects.size }
         val crashes = round.step()
-        broadcast(frame(moving))
+        moving.mapTo(moves, ::describeMove)
         for (pick in round.picks) broadcast(describe(pick))
         for (erasure in round.erasures) broadcast(describe(erasure))
         for (item in round.items - itemsBefore.toSet()) broadcast(announce(item))
@@ -323,7 +393,8 @@ class Room(
         val effectsChanged = round.picks.isNotEmpty() || round.snakes.sumOf { it.effects.size } != effectsBefore
         if (crashes.isNotEmpty() || effectsChanged) broadcastState()
         if (phase == Phase.MATCH_OVER) {
-            records.add(seats.filter { it.named }.map { MatchResult(it.name, it.id == winner, it.stats) })
+            // Beating nobody but the computer is no record.
+            if (seats.count { !it.isBot } > 1) records.add(seats.filter { it.named }.map { MatchResult(it.name, it.id == winner, it.stats) })
         }
     }
 
@@ -365,7 +436,7 @@ class Room(
 
     private fun nextRoundOnceEveryoneIsReady() {
         val online = seats.filter { it.online }
-        val tooFew = online.size < if (target > 0) 2 else 1
+        val tooFew = online.all { it.isBot } || online.size < if (target > 0) 2 else 1
         if (tooFew != waiting) {
             waiting = tooFew
             broadcastState()
@@ -390,8 +461,17 @@ class Room(
     }
 
     private fun broadcast(text: String) {
+        tellMoves() // What happened there makes no sense before.
         for (seat in seats) seat.connection?.send(text)
         for (screen in screens) screen.send(text)
+    }
+
+    /** [id, x, y, width] for every snake that moved. Sent 60 times a second, so it is built by hand. */
+    private fun tellMoves() {
+        if (moves.isEmpty()) return
+        val text = moves.joinToString(",", """{"t":"f","s":[""", "]}")
+        moves.clear()
+        broadcast(text)
     }
 
     private fun broadcastState() {
@@ -406,6 +486,7 @@ class Room(
             put("paused", paused)
             put("tvAway", hostAway && hostKey == null)
             put("waiting", waiting)
+            put("fast", isLeftToBots)
             put("count", if (phase == Phase.COUNTDOWN) (ticksLeft + Rules.TICKS_PER_SECOND - 1) / Rules.TICKS_PER_SECOND else 0)
             put("round", roundNumber)
             put("target", if (phase == Phase.LOBBY) maxOf(0, pointsToWin()) else target)
@@ -423,6 +504,8 @@ class Room(
                     put("host", seat.isHost)
                     put("online", seat.online)
                     put("ready", seat.ready)
+                    put("bot", seat.bot?.wireName.orEmpty())
+                    put("autopilot", !seat.isBot && seat.id in pilots)
                     put("alive", snake != null)
                     putJsonArray("effects") { if (round?.isOver == false) snake?.let { addEffects(it) } }
                 }
@@ -532,10 +615,7 @@ class Room(
         }.toString()
     }
 
-    /** Sent 60 times a second, so it is built by hand: [id, x, y, width] for every snake that moved. */
-    private fun frame(snakes: List<Snake>) = snakes.joinToString(",", """{"t":"f","s":[""", "]}") {
-        "[${it.id},${tenths(it.x)},${tenths(it.y)},${width(it.pen, it.radius)}]"
-    }
+    private fun describeMove(snake: Snake) = "[${snake.id},${tenths(snake.x)},${tenths(snake.y)},${width(snake.pen, snake.radius)}]"
 
     /** Half the width of a line, or 0 in a gap. */
     private fun width(pen: Boolean, radius: Float) = if (pen) tenths(radius) else 0f
@@ -544,6 +624,10 @@ class Room(
 
     private companion object {
         const val MAX_NAME_LENGTH = 12
+        val BOT_NAMES = listOf("Chip", "Pixel", "Turbo", "Gizmo", "Bolt")
+
+        /** How many steps at once, when only AI players are left. */
+        const val FAST_FORWARD = 3
     }
 }
 
@@ -555,5 +639,6 @@ private fun parse(text: String): JsonObject? = try {
 
 private fun JsonObject.text(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 private fun JsonObject.number(key: String): Int? = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+private fun JsonObject.level(): BotLevel? = text("level").let { name -> BotLevel.entries.find { it.wireName == name } }
 private fun JsonObject.texts(key: String): List<String>? = (get(key) as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
 private fun JsonObject.flag(key: String): Boolean? = (get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull

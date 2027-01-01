@@ -142,6 +142,11 @@ ol { list-style: none; padding: 0; }
 #lobby-players .empty { color: var(--edge); }
 #lobby-players .empty path { stroke-dasharray: .001 .115; }
 #lobby-players .empty .name { color: var(--dust); }
+#lobby-players :is(.empty, .bot) { flex-wrap: nowrap; }
+.small { flex: none; color: var(--chalk); min-height: 34px; padding: 0 14px; font-size: 16px; }
+.small:first-of-type { margin-left: auto; }
+.remove { display: grid; place-items: center; width: 34px; margin-left: -6px; padding: 0; color: var(--dust); }
+.remove svg { width: 20px; fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; }
 .colors { display: flex; width: 100%; margin: -2px 0 4px -6px; }
 .colors button { position: relative; flex: 0 1 40px; min-width: 0; min-height: 0; padding: 0; aspect-ratio: 1; border-radius: 50%; background: none; }
 .colors button::before { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: var(--color); }
@@ -216,6 +221,8 @@ ol { list-style: none; padding: 0; }
   pointer-events: none;
 }
 #caption:empty { display: none; }
+/* Small and near the edge, while the game goes on. */
+#caption.aside { padding: 3px 16px; font-size: 16px; translate: 0 -12vh; }
 .panel {
   position: absolute;
   top: 50%;

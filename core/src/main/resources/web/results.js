@@ -257,7 +257,7 @@ export async function loadRecords() {
     return false;
   }
   if (!list.length) {
-    $("records-table").replaceChildren(element("p", "", "Nothing here yet. Play a match to the end, and everyone's totals are kept on the host's device."));
+    $("records-table").replaceChildren(element("p", "", "Nothing here yet. Play a match to the end, and everyone's totals are kept on the host's device. It takes two people: beating the AI alone doesn't count."));
     return false;
   }
   const table = element("table");

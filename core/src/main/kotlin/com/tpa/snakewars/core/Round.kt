@@ -33,14 +33,78 @@ class PathPoint(val x: Float, val y: Float, pen: Boolean, val radius: Float) {
         internal set
 }
 
+/** The front end of a snake, a real one or one that a [Pilot] imagines. */
+internal class Head(var x: Float, var y: Float, var angle: Float) {
+    var turn = 0
+        private set
+
+    /** With square turns: the corner still to come, and how far it is from the last one. */
+    private var corner = 0
+    private var sinceCorner = 0f
+
+    fun set(other: Head) {
+        x = other.x
+        y = other.y
+        angle = other.angle
+        turn = other.turn
+        corner = other.corner
+        sinceCorner = other.sinceCorner
+    }
+
+    /** Sets the direction to keep turning in: -1 left, 0 straight, 1 right. */
+    fun steer(direction: Int) {
+        // Remembered, so that a quick tap still makes a corner.
+        if (direction != 0 && direction != turn) corner = direction
+        turn = direction
+    }
+
+    /** Goes on for [ticks] times the usual distance. The turning circle stays the same size at every pace. */
+    fun advance(ticks: Float, square: Boolean, reversed: Boolean) {
+        val distance = ticks * Rules.STEP
+        val change = if (square) corner(distance) else turn * ticks * Rules.TURN
+        angle += if (reversed) -change else change
+        x += cos(angle) * distance
+        y += sin(angle) * distance
+    }
+
+    /** A quarter turn if it is time for one, or 0. */
+    private fun corner(distance: Float): Float {
+        sinceCorner += distance
+        val direction = when {
+            sinceCorner < Rules.MIN_CORNER -> 0
+            corner != 0 -> corner
+            sinceCorner >= Rules.HELD_CORNER -> turn
+            else -> 0
+        }
+        if (direction != 0) {
+            corner = 0
+            sinceCorner = 0f
+        }
+        return direction * (PI / 2).toFloat()
+    }
+
+    /** The first corner can come at once. */
+    fun beginSquareTurns() {
+        corner = 0
+        sinceCorner = Rules.MIN_CORNER
+    }
+
+    /** Comes back in on the other side of the board. */
+    fun wrap() {
+        x = x.wrappedInto(Rules.ARENA_WIDTH)
+        y = y.wrappedInto(Rules.ARENA_HEIGHT)
+    }
+
+    fun touchesWall(radius: Float) =
+        x !in radius..Rules.ARENA_WIDTH - radius || y !in radius..Rules.ARENA_HEIGHT - radius
+}
+
 class Snake internal constructor(start: Start, internal var solidLeft: Float) {
     val id = start.id
-    var x = start.x
-        internal set
-    var y = start.y
-        internal set
-    var angle = start.angle
-        internal set
+    internal val head = Head(start.x, start.y, start.angle)
+    val x get() = head.x
+    val y get() = head.y
+    val angle get() = head.angle
     var alive = true
         internal set
 
@@ -68,11 +132,6 @@ class Snake internal constructor(start: Start, internal var solidLeft: Float) {
     /** Whether its line has a gap here. */
     internal var inGap = false
     internal var gapLeft = 0f
-    internal var turn = 0
-
-    /** With square turns: the corner still to come, and how far it is from the last one. */
-    internal var corner = 0
-    internal var sinceCorner = 0f
 
     /** Everywhere this snake has been, so a player who joins late can draw it. */
     val path = mutableListOf(PathPoint(x, y, true, radius))
@@ -113,11 +172,7 @@ class Round(
 
     /** Sets the direction a snake keeps turning in: -1 left, 0 straight, 1 right. */
     fun steer(id: Int, direction: Int) {
-        val snake = snakes.find { it.id == id } ?: return
-        val turn = direction.coerceIn(-1, 1)
-        // Remembered, so that a quick tap still makes a corner.
-        if (turn != 0 && turn != snake.turn) snake.corner = turn
-        snake.turn = turn
+        snakes.find { it.id == id }?.head?.steer(direction.coerceIn(-1, 1))
     }
 
     /** Makes a snake crash on the next step, for example because its player left. */
@@ -153,55 +208,30 @@ class Round(
     // ---- moving
 
     private fun move(snake: Snake) {
-        val distance = snake.pace * Rules.STEP
-        val side = if (PowerUp.REVERSED in snake.effects) -1 else 1
-        // The turning circle stays the same size at every pace.
-        snake.angle += side * if (PowerUp.SQUARE in snake.effects) corner(snake, distance) else snake.turn * snake.pace * Rules.TURN
-        snake.x += cos(snake.angle) * distance
-        snake.y += sin(snake.angle) * distance
-        snake.travelled += distance
-        if (snake.passesWalls) {
-            snake.x = snake.x.wrappedInto(Rules.ARENA_WIDTH)
-            snake.y = snake.y.wrappedInto(Rules.ARENA_HEIGHT)
-        }
+        snake.head.advance(paceOf(snake), PowerUp.SQUARE in snake.effects, PowerUp.REVERSED in snake.effects)
+        snake.travelled += paceOf(snake) * Rules.STEP
+        if (snake.passesWalls) snake.head.wrap()
         val change = snake.effects.wantedRadius() - snake.radius
         snake.radius += change.coerceIn(-Rules.WIDTH_CHANGE, Rules.WIDTH_CHANGE)
     }
 
-    /** A quarter turn if it is time for one, or 0. */
-    private fun corner(snake: Snake, distance: Float): Float {
-        snake.sinceCorner += distance
-        val direction = when {
-            snake.sinceCorner < Rules.MIN_CORNER -> 0
-            snake.corner != 0 -> snake.corner
-            snake.sinceCorner >= Rules.HELD_CORNER -> snake.turn
-            else -> 0
-        }
-        if (direction != 0) {
-            snake.corner = 0
-            snake.sinceCorner = 0f
-        }
-        return direction * (PI / 2).toFloat()
-    }
-
-    private val Snake.pace get() = speed.factor * effects.pace()
+    /** How fast it is, compared to a normal snake in a normal game. */
+    internal fun paceOf(snake: Snake) = speed.factor * snake.effects.pace()
 
     /** Walls never close on a snake that is still inside one. */
     private val Snake.passesWalls get() = insideWall || PowerUp.WALLS in effects
 
-    private fun touchesWall(snake: Snake) =
-        snake.x !in snake.radius..Rules.ARENA_WIDTH - snake.radius ||
-            snake.y !in snake.radius..Rules.ARENA_HEIGHT - snake.radius
+    private fun touchesWall(snake: Snake) = snake.head.touchesWall(snake.radius)
 
     private fun stopAtWall(snake: Snake) {
         snake.insideWall = snake.passesWalls && touchesWall(snake)
         if (snake.insideWall) return
-        snake.x = snake.x.coerceIn(snake.radius, Rules.ARENA_WIDTH - snake.radius)
-        snake.y = snake.y.coerceIn(snake.radius, Rules.ARENA_HEIGHT - snake.radius)
+        snake.head.x = snake.x.coerceIn(snake.radius, Rules.ARENA_WIDTH - snake.radius)
+        snake.head.y = snake.y.coerceIn(snake.radius, Rules.ARENA_HEIGHT - snake.radius)
     }
 
     private fun updateGap(snake: Snake) {
-        val distance = snake.pace * Rules.STEP
+        val distance = paceOf(snake) * Rules.STEP
         if (snake.inGap) {
             snake.gapLeft -= distance
             if (snake.gapLeft <= 0) {
@@ -235,13 +265,23 @@ class Round(
         it !== snake && hypot(it.x - snake.x, it.y - snake.y) < crashDistance(it.radius, snake.radius)
     }
 
-    private fun lineHitBy(snake: Snake) = trails.nearestOwner(snake.x, snake.y) { point ->
-        val distance = crashDistance(point.radius, snake.radius)
+    private fun lineHitBy(snake: Snake) = trails.nearestOwner(snake.x, snake.y) { reach(it, snake.id, snake.travelled, snake.radius) }
+
+    /** Whether [snake] would hit a line at this place, if it were this wide and had come [further] by then. */
+    internal fun hasLineAt(x: Float, y: Float, radius: Float, snake: Snake, further: Float) =
+        trails.hasOwner(x, y) { reach(it, snake.id, snake.travelled + further, radius) }
+
+    /** Whether there is a line in this [SQUARE] of the board. */
+    internal fun hasLineIn(column: Int, row: Int) = trails.isUsed(column, row)
+
+    /** How close a snake has to come to this point of a line to crash. */
+    private fun reach(point: TrailGrid.Point, id: Int, travelled: Float, radius: Float): Float {
+        val distance = crashDistance(point.radius, radius)
         // The piece right behind a head always touches it, so it doesn't count.
-        if (point.owner == snake.id && snake.travelled - point.travelled < 2 * distance) 0f else distance
+        return if (point.owner == id && travelled - point.travelled < 2 * distance) 0f else distance
     }
 
-    private fun crashDistance(radius: Float, other: Float) = (radius + other) * Rules.CRASH_OVERLAP
+    internal fun crashDistance(radius: Float, other: Float) = (radius + other) * Rules.CRASH_OVERLAP
 
     private fun noticeGap(snake: Snake) {
         val inside = !snake.isGhost && holes.nearestOwner(snake.x, snake.y) { point ->
@@ -282,10 +322,7 @@ class Round(
     }
 
     internal fun give(snake: Snake, kind: PowerUp) {
-        if (kind == PowerUp.SQUARE && kind !in snake.effects) {
-            snake.corner = 0
-            snake.sinceCorner = Rules.MIN_CORNER
-        }
+        if (kind == PowerUp.SQUARE && kind !in snake.effects) snake.head.beginSquareTurns()
         snake.effects[kind] = kind.ticks
     }
 
@@ -341,7 +378,7 @@ private fun Map<PowerUp, Int>.pace(): Float {
     return faster * slower
 }
 
-private fun Map<PowerUp, Int>.wantedRadius(): Float {
+internal fun Map<PowerUp, Int>.wantedRadius(): Float {
     val thin = if (PowerUp.THIN in this) Rules.THIN else 1f
     val thick = if (PowerUp.THICK in this) Rules.THICK else 1f
     return Rules.RADIUS * thin * thick
@@ -349,13 +386,16 @@ private fun Map<PowerUp, Int>.wantedRadius(): Float {
 
 private fun Float.wrappedInto(size: Float) = if (this < 0) this + size else if (this >= size) this - size else this
 
+/** The board is divided into squares of this size. Two thick lines need the most room. */
+internal const val SQUARE = 2 * Rules.THICK * Rules.RADIUS
+
 /** Trail points bucketed into squares, so a crash check only looks at the points nearby. */
 private class TrailGrid {
     /** [travelled] is how far the [owner] had come when it was here. */
     class Point(val x: Float, val y: Float, val radius: Float, val owner: Int, val travelled: Float)
 
-    private val columns = (Rules.ARENA_WIDTH / CELL).toInt() + 1
-    private val rows = (Rules.ARENA_HEIGHT / CELL).toInt() + 1
+    private val columns = (Rules.ARENA_WIDTH / SQUARE).toInt() + 1
+    private val rows = (Rules.ARENA_HEIGHT / SQUARE).toInt() + 1
     private val cells = arrayOfNulls<MutableList<Point>>(columns * rows)
 
     fun add(snake: Snake) {
@@ -371,7 +411,7 @@ private class TrailGrid {
     inline fun nearestOwner(x: Float, y: Float, reach: (Point) -> Float): Int? {
         var deepest = 0f
         var owner: Int? = null
-        forEachCell(x, y, CELL) { cell ->
+        forEachCell(x, y, SQUARE) { cell ->
             for (point in cell) {
                 val depth = reach(point) - hypot(point.x - x, point.y - y)
                 if (depth > deepest) {
@@ -381,6 +421,21 @@ private class TrailGrid {
             }
         }
         return owner
+    }
+
+    fun isUsed(column: Int, row: Int) = !cells[row * columns + column].isNullOrEmpty()
+
+    /** The same as whether there is a [nearestOwner], but quicker. */
+    inline fun hasOwner(x: Float, y: Float, reach: (Point) -> Float): Boolean {
+        forEachCell(x, y, SQUARE) { cell ->
+            for (point in cell) {
+                val awayX = point.x - x
+                val awayY = point.y - y
+                val near = reach(point)
+                if (awayX * awayX + awayY * awayY < near * near) return true
+            }
+        }
+        return false
     }
 
     /** All points up to [distance] away. */
@@ -398,13 +453,8 @@ private class TrailGrid {
         }
     }
 
-    private fun column(x: Float) = (x / CELL).toInt().coerceIn(0, columns - 1)
-    private fun row(y: Float) = (y / CELL).toInt().coerceIn(0, rows - 1)
-
-    private companion object {
-        /** Two thick lines need the most room. */
-        const val CELL = 2 * Rules.THICK * Rules.RADIUS
-    }
+    private fun column(x: Float) = (x / SQUARE).toInt().coerceIn(0, columns - 1)
+    private fun row(y: Float) = (y / SQUARE).toInt().coerceIn(0, rows - 1)
 }
 
 /** Random starting places that are spread out and don't face a nearby wall. */

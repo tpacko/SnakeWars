@@ -48,6 +48,9 @@ object Rules {
     const val HELD_CORNER = 80f
     const val MIN_CORNER = 30f
 
+    /** How far a player sees while the lights are out. */
+    const val DARK_SIGHT = 190f
+
     /** Ticks until the first power-up of a round appears, and between one and the next. */
     const val FIRST_ITEM_TICKS = 2 * TICKS_PER_SECOND
     const val MIN_ITEM_TICKS = 2 * TICKS_PER_SECOND

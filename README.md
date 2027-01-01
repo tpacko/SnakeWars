@@ -24,6 +24,10 @@ Everyone can pick any colour that isn't too close to someone else's.
 
 ![The colour circle, with the colours of the others dimmed](docs/images/colours.webp)
 
+### AI players
+
+The host can fill free seats in the lobby with **Add AI** and tap a level to switch between easy, normal, hard and brutal. An AI player makes way as soon as a person wants its seat, even in the middle of a match: they get its snake and steer it from their first turn on. Once only AI players are left in a round, it goes three times as fast. Matches of one person against the AI don't count for the records.
+
 ### On a TV
 
 Install the same app on an Android TV and open it. It hosts a game right away and shows a QR code, so all five players can use their phones. The TV doesn't play: it shows the whole board, the replays and the scores, and plays the sounds. Whoever joins first is the host and starts the match from their phone.

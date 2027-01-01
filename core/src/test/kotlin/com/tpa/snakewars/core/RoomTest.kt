@@ -1339,4 +1339,210 @@ class RoomTest {
         room.setPaused(true)
         assertFalse(host.state.flag("tvAway"))
     }
+
+    // ---- AI players
+
+    private fun Player.addBot(level: String = "normal") = say("""{"t":"addBot","level":"$level"}""")
+    private fun Player.removeBot(id: Int) = say("""{"t":"removeBot","id":$id}""")
+    private val JsonObject.bots get() = players.filter { it.text("bot").isNotEmpty() }
+    private val JsonObject.people get() = players.filter { it.text("bot").isEmpty() }.map { it.text("name") }
+
+    @Test
+    fun theHostAddsAiPlayers() {
+        val host = host()
+        val ann = guest("Ann")
+        host.addBot("hard")
+        val bot = ann.state.bots.single()
+        assertEquals("hard", bot.text("bot"))
+        assertTrue(bot.text("name").isNotBlank())
+        assertTrue("nobody has to wait for it", bot.flag("online") && bot.flag("ready"))
+        assertEquals("they count as opponents", 10, ann.state.int("target"))
+        assertEquals(3, ann.state.colors().values.toSet().size)
+    }
+
+    @Test
+    fun anAiPlayerCanPlayAtEveryLevel() {
+        val host = host()
+        host.addBot()
+        for (level in listOf("easy", "normal", "hard", "brutal")) {
+            host.say("""{"t":"botLevel","id":2,"level":"$level"}""")
+            assertEquals(level, host.state.bots.single().text("bot"))
+        }
+    }
+
+    @Test
+    fun theHostChangesAndRemovesAiPlayers() {
+        val host = host()
+        guest("Ann")
+        host.addBot("easy")
+        host.addBot("easy")
+        host.say("""{"t":"botLevel","id":4,"level":"hard"}""")
+        assertEquals(listOf("easy", "hard"), host.state.bots.map { it.text("bot") })
+        host.removeBot(3)
+        assertEquals(listOf(4), host.state.bots.map { it.int("id") })
+        host.removeBot(2)
+        host.say("""{"t":"botLevel","id":2,"level":"hard"}""")
+        assertEquals("people are no bots", listOf("Host", "Ann"), host.state.people)
+    }
+
+    @Test
+    fun nobodyElseCanChangeTheAiPlayersAndNotDuringAMatch() {
+        val host = host()
+        val ann = guest("Ann")
+        ann.addBot()
+        assertEquals(0, host.state.bots.size)
+        host.addBot("easy")
+        ann.removeBot(3)
+        ann.say("""{"t":"botLevel","id":3,"level":"hard"}""")
+        host.start()
+        host.addBot()
+        host.removeBot(3)
+        host.say("""{"t":"botLevel","id":3,"level":"hard"}""")
+        assertEquals(listOf("easy"), host.state.bots.map { it.text("bot") })
+    }
+
+    @Test
+    fun aiPlayersOnlyTakeFreeSeats() {
+        val host = host()
+        guest("Ann")
+        repeat(6) { host.addBot() }
+        assertEquals(5, host.state.players.size)
+        assertEquals("all with names of their own", 5, host.state.players.map { it.text("name") }.toSet().size)
+    }
+
+    @Test
+    fun anAiPlayerMakesWayForAPerson() {
+        val host = host()
+        repeat(4) { host.addBot() }
+        val ann = guest("Ann")
+        assertEquals(listOf("Host", "Ann"), host.state.people)
+        assertEquals(3, host.state.bots.size)
+        assertEquals(0, ann.ofType("full").size)
+        repeat(3) { guest("G$it") }
+        assertEquals("now it is full", 1, guest("Late").ofType("full").size)
+    }
+
+    @Test
+    fun aHostWhoComesBackAlwaysFindsASeat() {
+        val host = host()
+        repeat(4) { host.addBot() }
+        host.leave()
+        repeat(4) { guest("G$it") }
+        assertEquals(1, guest("G5").ofType("full").size)
+        assertEquals(1, Player("Host", host = true).join().ofType("welcome").size)
+    }
+
+    @Test
+    fun aPersonCanTakeTheColourOfAnAiPlayer() {
+        val host = host()
+        host.addBot()
+        val wanted = host.state.bots.single().text("color")
+        host.pick(wanted)
+        assertEquals(wanted, host.state.colors()["Host"])
+        assertNotEquals(wanted, host.state.bots.single().text("color"))
+        val favourite = host.state.bots.single().text("color")
+        val ann = Player("Ann")
+        ann.say("""{"t":"join","token":"a","name":"Ann","color":"$favourite"}""")
+        assertEquals(favourite, ann.state.colors()["Ann"])
+        assertEquals(3, ann.state.colors().values.toSet().size)
+    }
+
+    private fun roomWithBots(level: String, bots: Int, starts: (List<Int>) -> List<Start> = lanes): Player {
+        room = Room(HOST_KEY, random = Random(3), powerUps = emptySet(), starts = starts)
+        return host().also { host -> repeat(bots) { host.addBot(level) } }
+    }
+
+    @Test
+    fun aiPlayersSteerAndScore() {
+        val host = roomWithBots("normal", 1)
+        host.start()
+        host.tickUntil("roundOver")
+        assertEquals("the host went straight into the wall", mapOf(1 to 0, 2 to 1), host.state.scores())
+        host.tickUntil("matchOver", 20_000) // Although nobody but the host taps after a round.
+        assertEquals(2, host.state.int("winner"))
+    }
+
+    @Test
+    fun aMatchAgainstAiPlayersAloneIsNotForTheRecords() {
+        val records = Records()
+        room = Room(HOST_KEY, records, Random(3), powerUps = emptySet(), starts = lanes)
+        val host = host()
+        host.addBot()
+        host.choose("normal", "short")
+        host.start()
+        host.tickUntil("matchOver", 20_000)
+        assertEquals(emptyList<String>(), records.names())
+        host.say("""{"t":"stop"}""")
+        guest("Ann")
+        host.start()
+        host.tickUntil("matchOver", 50_000)
+        assertEquals("two people, but no bots", setOf("Host", "Ann"), records.names().toSet())
+    }
+
+    @Test
+    fun anAiPlayerNeverHosts() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        ann.addBot()
+        val leo = guest("Leo")
+        ann.leave()
+        assertEquals("Leo", tv.hostName)
+        leo.leave()
+        assertEquals("", tv.hostName)
+        assertEquals(1, tv.state.bots.size)
+        assertTrue(guest("Mia").ofType("welcome").single().flag("host"))
+    }
+
+    @Test
+    fun aiPlayersDoNotPlayOnWithoutPeople() {
+        val tv = onTv()
+        val ann = guest("Ann")
+        repeat(2) { ann.addBot() }
+        ann.start()
+        ann.tickUntil("playing")
+        ann.leave()
+        tv.tickUntil("roundOver", 20_000)
+        val round = tv.state.int("round")
+        tv.tickUntil("lobby")
+        assertEquals(round, tv.state.int("round"))
+        assertFalse(room.isRunning)
+    }
+
+    @Test
+    fun aLatecomerTakesOverTheSnakeOfAnAiPlayer() {
+        val host = roomWithBots("normal", 4) { ids -> ids.map { Start(it, 900f, 150f * it, 0f) } }
+        host.start()
+        host.tickUntil("playing")
+        tick(5)
+        val color = host.state.player(5).text("color")
+        val late = guest("Late")
+        assertEquals(5, late.id)
+        assertEquals("its line is already on the board", color, late.state.player(5).text("color"))
+        assertTrue(late.state.player(5).flag("autopilot"))
+        tick(300)
+        assertTrue("still steered away from the wall", late.state.player(5).flag("alive"))
+
+        late.say("""{"t":"turn","d":1}""")
+        late.say("""{"t":"turn","d":0}""")
+        assertFalse(late.state.player(5).flag("autopilot"))
+        repeat(1000) { if (late.state.player(5).flag("alive")) room.tick() }
+        assertFalse("nobody steers it any more", late.state.player(5).flag("alive"))
+    }
+
+    @Test
+    fun whatIsLeftToAiPlayersGoesFaster() {
+        val host = roomWithBots("normal", 3)
+        host.start()
+        host.tickUntil("playing")
+        tick(10)
+        fun JsonObject.steps() = getValue("s").jsonArray.count { it.jsonArray[0].jsonPrimitive.int == 2 }
+        assertEquals(1, host.ofType("f").last().steps())
+        assertFalse(host.state.flag("fast"))
+        while (host.state.player(1).flag("alive")) room.tick()
+        assertTrue(host.state.flag("fast"))
+        room.tick()
+        assertEquals(3, host.ofType("f").last().steps())
+        host.tickUntil("roundOver", 20_000)
+        assertFalse(host.state.flag("fast"))
+    }
 }

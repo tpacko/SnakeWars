@@ -368,27 +368,56 @@ function drawLobby() {
   $("lobby-note").textContent = state.tvAway ? TV_AWAY : isHost ? goal + readiness() : online ? pace + goal + "Waiting for " + hostName() + " to start." : "";
 
   // Only redrawn when it has changed, so that a colour can be picked with the keyboard.
-  const now = JSON.stringify(state.players.map((p) => [p.id, p.name, p.color, p.ready]));
+  const now = JSON.stringify([isHost, state.players.map((p) => [p.id, p.name, p.color, p.ready, p.bot])]);
   if (now === lobbyShown) return;
   lobbyShown = now;
   const rows = state.players.map((p) => {
-    const row = element("li");
+    const row = element("li", p.bot ? "bot" : "");
     row.append(snakeMark(p.color, lobbyIds.has(p.id) ? "" : "new"), element("span", "name", p.name));
     const tag = p.id === myId ? "you" : p.host ? "host" : "";
     if (tag) row.append(element("span", "tag", tag));
-    if (!p.host) row.append(readyMark(p.ready));
+    if (p.bot) row.append(element("span", "tag", isHost ? "AI" : LEVELS[p.bot] + " AI"));
+    else if (!p.host) row.append(readyMark(p.ready));
+    if (p.bot && isHost) row.append(...botButtons(p));
     if (p.id === myId) row.append(colorPicker(p.color));
     return row;
   });
   if (rows.length < 5) {
     const row = element("li", "empty");
-    row.append(snakeMark(0), element("span", "name", ["Waiting for players", "Waiting for others to join"][rows.length] ?? "Room for " + (5 - rows.length) + " more"));
+    const waiting = !isHost && ["Waiting for players", "Waiting for others to join"][rows.length];
+    row.append(snakeMark(0), element("span", "name", waiting || "Room for " + (5 - rows.length) + " more"));
+    if (isHost) row.append(lobbyButton("add", "Add AI", "Add an AI player", () => send({ t: "addBot", level: localStorage.botLevel || "normal" })));
     rows.push(row);
   }
-  const focused = document.activeElement?.dataset.color;
+  const { color, key } = document.activeElement?.dataset ?? {};
   $("lobby-players").replaceChildren(...rows);
-  if (focused) $("lobby-players").querySelector("[aria-pressed=true]")?.focus();
+  if (color) $("lobby-players").querySelector("[aria-pressed=true]")?.focus();
+  if (key) $("lobby-players").querySelector(`[data-key="${key}"]`)?.focus();
   lobbyIds = new Set(state.players.map((p) => p.id));
+}
+
+const LEVELS = { easy: "Easy", normal: "Normal", hard: "Hard", brutal: "Brutal" };
+
+function lobbyButton(key, text, label, onClick) {
+  const button = element("button", "small", text);
+  button.dataset.key = key;
+  if (label) button.setAttribute("aria-label", label);
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+/** For the host: how well an AI player plays, and a way to get rid of it. */
+function botButtons({ id, name, bot }) {
+  const names = Object.keys(LEVELS);
+  const next = names[(names.indexOf(bot) + 1) % names.length];
+  const level = lobbyButton("level" + id, LEVELS[bot], name + " plays at level " + LEVELS[bot] + ". Change to " + LEVELS[next], () => {
+    localStorage.botLevel = next; // For the next one too.
+    send({ t: "botLevel", id, level: next });
+  });
+  const remove = lobbyButton("remove" + id, "", "Remove " + name, () => send({ t: "removeBot", id }));
+  remove.classList.add("remove");
+  remove.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7L17 17M17 7L7 17"/></svg>';
+  return [level, remove];
 }
 
 function pickColor(color) {
@@ -424,7 +453,7 @@ function colorPicker(mine) {
 
 /** For the host, who can start either way. */
 function readiness() {
-  const guests = state.players.filter((p) => p.online && !p.host);
+  const guests = state.players.filter((p) => p.online && !p.host && !p.bot);
   const ready = guests.filter((p) => p.ready).length;
   if (!guests.length) return "";
   return ready === guests.length ? "Everyone is ready." : ready + " of " + guests.length + " ready.";
@@ -578,6 +607,8 @@ function effectsOf({ effects }) {
   return row;
 }
 
+const FAST = "Fast forward";
+
 function drawCaption() {
   let text = "";
   if (state.paused) text = state.tvAway ? "The TV shows something else" : isHost ? "" : "Paused by " + hostName();
@@ -585,7 +616,10 @@ function drawCaption() {
   else if (state.phase === "matchOver") text = (state.winner === myId ? "You win" : nameOf(state.winner) + " wins") + " the match";
   else if (state.phase === "roundOver" && !state.target) text = practiceResult();
   else if (state.phase === "playing" && player(myId) && !snakes.has(myId)) text = "You're in from the next round";
+  else if (player(myId)?.autopilot && player(myId).alive) text = "Steer to take over this snake";
+  else if (state.fast) text = FAST;
   $("caption").textContent = text;
+  $("caption").classList.toggle("aside", text === FAST);
 }
 
 function practiceResult() {

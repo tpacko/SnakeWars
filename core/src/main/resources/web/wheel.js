@@ -184,7 +184,8 @@ export function openWheel() {
 export function updateWheel(players, myId) {
   const taken = JSON.stringify(others.map((other) => [other.name, other.color]));
   me = players.find((p) => p.id === myId);
-  others = players.filter((p) => p !== me).map(({ name, color }) => ({ name, color, lab: lab(color) }));
+  others = players.filter((p) => p !== me && !p.bot) // An AI player gives up its colour.
+    .map(({ name, color }) => ({ name, color, lab: lab(color) }));
   if ($("color").open && taken !== JSON.stringify(others.map((other) => [other.name, other.color]))) paint();
   draw();
 }
