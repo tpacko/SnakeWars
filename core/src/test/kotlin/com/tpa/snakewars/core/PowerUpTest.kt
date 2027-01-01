@@ -371,6 +371,26 @@ class PowerUpTest {
         assertEquals("but new lines count", listOf(Crash(2, CrashCause.LINE, 3)), round.run(120))
     }
 
+    @Test
+    fun anEraserIsMuchRarerThanAnythingElse() {
+        fun share(kinds: List<PowerUp>) = kinds.groupingBy { it }.eachCount().let { counts ->
+            counts.getOrDefault(PowerUp.ERASER, 0) / (counts - PowerUp.ERASER).values.average()
+        }
+        val onTheBoard = List(6000) { seed ->
+            val round = Round(listOf(Start(1, 200f, 100f, EAST), Start(2, 200f, 800f, EAST)), powerUps = PowerUp.entries.toSet(), random = Random(seed), solidLength = noGaps)
+            while (round.items.isEmpty()) round.step()
+            round.items.single().kind
+        }
+        assertEquals("a fifth as often on the board", 0.2, share(onTheBoard), 0.06)
+        val inMysteries = List(6000) { seed ->
+            val round = Round(listOf(Start(1, 200f, 200f, EAST), Start(2, 200f, 700f, EAST)), powerUps = PowerUp.entries.toSet(), random = Random(seed), solidLength = noGaps)
+            round.drop(PowerUp.MYSTERY, 230f, 200f)
+            while (round.picks.isEmpty()) round.step()
+            round.picks.single().kind
+        }
+        assertEquals("and in a mystery", 0.2, share(inMysteries), 0.06)
+    }
+
     // ---- mystery
 
     private fun openCrates(powerUps: Set<PowerUp>, snakes: Int = 3) = List(200) { seed ->

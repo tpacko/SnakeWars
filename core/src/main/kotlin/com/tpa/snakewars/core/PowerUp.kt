@@ -1,5 +1,7 @@
 package com.tpa.snakewars.core
 
+import kotlin.random.Random
+
 /** Whom a power-up changes. */
 enum class Target(val wireName: String) {
     SELF("self"),
@@ -39,6 +41,18 @@ enum class PowerUp(val wireName: String, val target: Target, seconds: Int) {
 
     /** How long it lasts. */
     val ticks = seconds * Rules.TICKS_PER_SECOND
+
+    /** How often it turns up, compared to the others. An empty board again and again would spoil the game. */
+    internal val weight get() = if (this == ERASER) 1 else 5
+}
+
+/** Any of these, but some less often than others. */
+internal fun List<PowerUp>.draw(random: Random): PowerUp {
+    var left = random.nextInt(sumOf { it.weight })
+    return first { kind ->
+        left -= kind.weight
+        left < 0
+    }
 }
 
 /** A power-up lying on the board. */

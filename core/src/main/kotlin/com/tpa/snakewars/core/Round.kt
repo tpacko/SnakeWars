@@ -318,7 +318,7 @@ class Round(
     /** Anything that is in the game, or simply anything if there is nothing else. */
     private fun whatIsInside(): PowerUp {
         val others = PowerUp.entries - PowerUp.MYSTERY
-        return others.filter { it in powerUps }.ifEmpty { others }.random(random)
+        return others.filter { it in powerUps }.ifEmpty { others }.draw(random)
     }
 
     internal fun give(snake: Snake, kind: PowerUp) {
@@ -355,7 +355,7 @@ class Round(
         val x = random.between(Rules.ITEM_MARGIN, Rules.ARENA_WIDTH - Rules.ITEM_MARGIN)
         val y = random.between(Rules.ITEM_MARGIN, Rules.ARENA_HEIGHT - Rules.ITEM_MARGIN)
         if (!hasRoomForItem(x, y)) return
-        drop(kinds.random(random), x, y)
+        drop(kinds.draw(random), x, y)
         ticksToNextItem = random.nextInt(Rules.MIN_ITEM_TICKS, Rules.MAX_ITEM_TICKS)
     }
 
